@@ -6,6 +6,7 @@ import {
   playStopChime,
   playSuccessChime,
   playErrorChime,
+  setSoundEffectsEnabled,
 } from '../audio/soundEffects';
 
 interface HUDState {
@@ -44,6 +45,19 @@ export const FloatingHUD: React.FC = () => {
         if (bar) bar.style.height = `${heights[i]}px`;
       }
     };
+
+    // Sync sound effects setting
+    window.electronAPI.getSettings().then((settings) => {
+      if (settings) {
+        setSoundEffectsEnabled(Boolean(settings.soundEffects));
+      }
+    }).catch(() => {});
+
+    const unsubSettings = window.electronAPI.onSettingsChanged?.((settings) => {
+      if (settings) {
+        setSoundEffectsEnabled(Boolean(settings.soundEffects));
+      }
+    });
 
     // Initialize recorder
     recorderRef.current = new AudioRecorder(
@@ -117,6 +131,7 @@ export const FloatingHUD: React.FC = () => {
       unsubStop();
       unsubCancel();
       unsubHUD();
+      unsubSettings?.();
     };
   }, []);
 

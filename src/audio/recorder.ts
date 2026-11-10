@@ -60,6 +60,10 @@ export class AudioRecorder {
     this.processor = audioContext.createScriptProcessor(bufferSize, 1, 1);
     this.processor.onaudioprocess = (event) => {
       if (!this.active) return;
+      // Always zero out output buffers so mic audio never passes through to the speakers
+      for (let i = 0; i < event.outputBuffer.numberOfChannels; i++) {
+        event.outputBuffer.getChannelData(i).fill(0);
+      }
       const channel = event.inputBuffer.getChannelData(0);
       const resampled =
         this.sampleRate === TARGET_SAMPLE_RATE
@@ -72,6 +76,7 @@ export class AudioRecorder {
       }
     };
     this.mute = audioContext.createGain();
+    this.mute.gain.setValueAtTime(0, audioContext.currentTime);
     this.mute.gain.value = 0;
     this.active = true;
     source.connect(this.processor);

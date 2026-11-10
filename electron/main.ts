@@ -759,6 +759,8 @@ function setupIPCHandlers() {
       setLaunchAtLogin(partial.openAtLogin);
     }
     updateTrayMenu();
+    hudWindow?.webContents.send('settings-changed', updated);
+    settingsWindow?.webContents.send('settings-changed', updated);
     return updated;
   });
 

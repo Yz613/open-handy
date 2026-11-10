@@ -1,6 +1,15 @@
 // Web Audio synthesized sound effects (No external audio files required)
 
 let audioCtx: AudioContext | null = null;
+let soundEffectsEnabled = true;
+
+export function setSoundEffectsEnabled(enabled: boolean) {
+  soundEffectsEnabled = enabled;
+}
+
+export function isSoundEffectsEnabled(): boolean {
+  return soundEffectsEnabled;
+}
 
 function getAudioContext(): AudioContext {
   if (!audioCtx) {
@@ -13,6 +22,7 @@ function getAudioContext(): AudioContext {
 }
 
 export function playStartChime() {
+  if (!soundEffectsEnabled) return;
   try {
     const ctx = getAudioContext();
     const osc = ctx.createOscillator();
@@ -38,6 +48,7 @@ export function playStartChime() {
 }
 
 export function playStopChime() {
+  if (!soundEffectsEnabled) return;
   try {
     const ctx = getAudioContext();
     const osc = ctx.createOscillator();
@@ -63,6 +74,7 @@ export function playStopChime() {
 }
 
 export function playSuccessChime() {
+  if (!soundEffectsEnabled) return;
   try {
     const ctx = getAudioContext();
     const now = ctx.currentTime;
@@ -90,6 +102,7 @@ export function playSuccessChime() {
 }
 
 export function playErrorChime() {
+  if (!soundEffectsEnabled) return;
   try {
     const ctx = getAudioContext();
     const now = ctx.currentTime;
