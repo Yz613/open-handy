@@ -49,6 +49,11 @@ class KeyListenerService {
     var otherKeyPressed: Bool = false
     var previousFlags: CGEventFlags = []
 
+    // Shortcut-recording capture state so chords (e.g. Control+Space) can be recorded
+    // while standalone modifiers (e.g. LeftControl) commit on key-up if pressed alone.
+    var pendingRecordModifier: Int64? = nil
+    var recordedOtherKeyDuringCapture: Bool = false
+
     // Dictation session started from this physical press (or a latched toggle).
     var dictationActive = false
     var latched = false
@@ -63,6 +68,10 @@ class KeyListenerService {
         self.targetKey = key
         self.mode = mode
         self.spec = parseHotkey(key)
+        self.isKeyDown = false
+        self.otherKeyPressed = false
+        self.armWork?.cancel()
+        self.armWork = nil
         let code = self.spec.singleModifier ?? self.spec.keyCode ?? -1
         sendJSON([
             "event": "hotkey_updated",
@@ -128,9 +137,9 @@ class KeyListenerService {
             }
         }
         armWork = work
-        // Short delay so Control/Command chords (Ctrl+C) don't flash the recorder,
-        // while a real hold still shows the indicator almost immediately.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+        // Short delay so Control/Command chords (Ctrl+C, Ctrl+A) cancel cleanly before
+        // flashing the recorder, while a real hold still begins almost immediately.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
     }
 
     func handlePressBegan() {
@@ -143,9 +152,7 @@ class KeyListenerService {
             return
         }
         endOnRelease = false
-        // Modifier holds start immediately. A delayed arm was cancelled by the extra
-        // keyDown macOS emits alongside Control, so the hold never began.
-        if mode == "pushToTalk" || spec.singleModifier != nil {
+        if mode == "pushToTalk" {
             beginDictation()
         } else {
             scheduleArm()
@@ -190,11 +197,12 @@ class KeyListenerService {
         }
     }
 
-    func noteOtherKey() {
-        // The Control press itself arrives with a companion key event. Cancelling
-        // on that event made a hold look like it did nothing.
-        if mode == "pushToTalk" { return }
-        if Date().timeIntervalSince1970 - keyDownTime < 0.25 { return }
+    func noteOtherKey(isNormalKey: Bool) {
+        let elapsed = Date().timeIntervalSince1970 - keyDownTime
+        // In push-to-talk mode, ignore stray key bumps after 350ms of active speaking,
+        // but still cancel immediate shortcut chords (like Ctrl+C / Ctrl+A in terminal).
+        if mode == "pushToTalk" && elapsed >= 0.35 { return }
+        if !isNormalKey && elapsed < 0.05 { return }
         otherKeyPressed = true
         armWork?.cancel()
         armWork = nil
@@ -203,12 +211,35 @@ class KeyListenerService {
         }
     }
 
+    func oppositeModifierCode(for keyCode: Int64) -> Int64? {
+        switch keyCode {
+        case 59: return 62 // LeftControl <-> RightControl
+        case 62: return 59
+        case 58: return 61 // LeftOption <-> RightOption
+        case 61: return 58
+        case 55: return 54 // LeftCommand <-> RightCommand
+        case 54: return 55
+        case 56: return 60 // LeftShift <-> RightShift
+        case 60: return 56
+        default: return nil
+        }
+    }
+
     func configuredModifierIsDown() -> Bool {
         guard let code = spec.singleModifier else { return false }
         if CGEventSource.keyState(.hidSystemState, key: CGKeyCode(truncatingIfNeeded: code)) {
             return true
         }
-        // Some keyboards never report the left/right keycode. The modifier flag still changes.
+        // CapsLock (57) is a latching state flag; never fall back to maskAlphaShift or it stays "held"
+        if code == 57 {
+            return false
+        }
+        // Do not let RightControl trigger LeftControl (or RightOption trigger LeftOption)
+        if let opposite = oppositeModifierCode(for: code),
+           CGEventSource.keyState(.hidSystemState, key: CGKeyCode(truncatingIfNeeded: opposite)) {
+            return false
+        }
+        // Fallback for external/virtual keyboards that only report the generic modifier flag
         if let flag = modifierFlag(for: code) {
             return CGEventSource.flagsState(.hidSystemState).contains(flag)
         }
@@ -219,6 +250,7 @@ class KeyListenerService {
         if !pasteInFlight, let tap = eventTapPort, !CGEvent.tapIsEnabled(tap: tap) {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
+        guard !isRecordingActive else { return }
         guard spec.singleModifier != nil else { return }
         let down = configuredModifierIsDown()
         if down && !isKeyDown {
@@ -258,18 +290,33 @@ class KeyListenerService {
     func handleSingleModifier(type: CGEventType, event: CGEvent, keyCode: Int64, flags: CGEventFlags, target: Int64) {
         if type == .keyDown {
             if event.getIntegerValueField(.keyboardEventAutorepeat) == 1 { return }
-            if keyCode != target && keyCode != 0 {
-                noteOtherKey()
+            // Note: keyCode 0 is ANSI 'A' on macOS, NOT "no keycode". Only ignore target itself and Fn synthetic (179).
+            if keyCode != target && keyCode != 179 && isKeyDown {
+                noteOtherKey(isNormalKey: true)
             }
             return
         }
 
         if type != .flagsChanged { return }
 
-        let matchesTarget = keyCode == target || (keyCode == 0 && modifierFlagChanged(target, flags: flags))
+        let matchesTarget: Bool
+        if keyCode == target {
+            matchesTarget = true
+        } else if keyCode == 0 && modifierFlagChanged(target, flags: flags) {
+            // Synthetic flagsChanged event with keyCode 0 — ensure opposite side isn't the one pressed
+            if let opposite = oppositeModifierCode(for: target),
+               CGEventSource.keyState(.hidSystemState, key: CGKeyCode(truncatingIfNeeded: opposite)) {
+                matchesTarget = false
+            } else {
+                matchesTarget = true
+            }
+        } else {
+            matchesTarget = false
+        }
+
         if !matchesTarget {
-            if modifierFlagChanged(keyCode == 0 ? target : keyCode, flags: flags) && keyCode != target {
-                noteOtherKey()
+            if isKeyDown && keyCode != target && modifierFlagChanged(keyCode, flags: flags) {
+                noteOtherKey(isNormalKey: false)
             }
             return
         }
@@ -316,11 +363,16 @@ class KeyListenerService {
         case 55, 54: return .maskCommand
         case 56, 60: return .maskShift
         case 63: return .maskSecondaryFn
+        case 57: return .maskAlphaShift
         default: return nil
         }
     }
 
     func isModifierPhysicallyDown(_ keyCode: Int64, flags: CGEventFlags) -> Bool {
+        if keyCode == 57 {
+            // CapsLock uses physical key state because maskAlphaShift latches across presses
+            return CGEventSource.keyState(.hidSystemState, key: 57)
+        }
         guard let flag = modifierFlag(for: keyCode) else { return false }
         return flags.contains(flag)
     }
@@ -341,17 +393,40 @@ class KeyListenerService {
 
     func handleRecordingCapture(type: CGEventType, event: CGEvent, keyCode: Int64, flags: CGEventFlags) -> Bool {
         if type == .flagsChanged {
-            if let modInfo = MODIFIER_NAMES[keyCode], isModifierPhysicallyDown(keyCode, flags: flags) {
-                sendJSON([
-                    "event": "recorded_key",
-                    "key": modInfo.id,
-                    "display": modInfo.display,
-                    "isModifier": true
-                ])
+            guard let modInfo = MODIFIER_NAMES[keyCode] else { return false }
+            let isDown = isModifierPhysicallyDown(keyCode, flags: flags)
+            if isDown {
+                if pendingRecordModifier == nil {
+                    pendingRecordModifier = keyCode
+                    recordedOtherKeyDuringCapture = false
+                }
+                return true
+            } else if pendingRecordModifier == keyCode {
+                pendingRecordModifier = nil
+                if !recordedOtherKeyDuringCapture {
+                    sendJSON([
+                        "event": "recorded_key",
+                        "key": modInfo.id,
+                        "display": modInfo.display,
+                        "isModifier": true
+                    ])
+                }
+                recordedOtherKeyDuringCapture = false
                 return true
             }
+            return false
         } else if type == .keyDown {
             if event.getIntegerValueField(.keyboardEventAutorepeat) == 1 { return true }
+            if keyCode == 53 {
+                // Escape cancels recording
+                pendingRecordModifier = nil
+                recordedOtherKeyDuringCapture = false
+                return false
+            }
+
+            recordedOtherKeyDuringCapture = true
+            pendingRecordModifier = nil
+
             var mods: [String] = []
             if flags.contains(.maskControl) { mods.pushOrKeep("Control") }
             if flags.contains(.maskAlternate) { mods.pushOrKeep("Alt") }
@@ -422,17 +497,6 @@ class KeyListenerService {
         return nil
     }
 
-    func elementContains(_ text: String, _ element: AXUIElement) -> Bool {
-        let probe = String(text.prefix(48))
-        guard !probe.isEmpty else { return false }
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &raw) == .success,
-              let value = raw as? String else {
-            return false
-        }
-        return value.contains(probe)
-    }
-
     func focusTextElement(in pid: pid_t) -> AXUIElement? {
         guard pid > 0 else { return nil }
         let app = AXUIElementCreateApplication(pid)
@@ -453,6 +517,11 @@ class KeyListenerService {
 
     func insertIntoFocusedField(_ text: String, pid: pid_t) -> Bool {
         guard !text.isEmpty, let element = focusTextElement(in: pid) else { return false }
+        var isSettable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &isSettable) == .success,
+              isSettable.boolValue else {
+            return false
+        }
         let before = elementValue(element)
         guard AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success else {
             return false
@@ -475,8 +544,17 @@ class KeyListenerService {
         if insertIntoFocusedField(text, pid: pid) {
             return true
         }
-        _ = focusTextElement(in: pid)
-        Thread.sleep(forTimeInterval: 0.2)
+        let alreadyFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        if !alreadyFrontmost {
+            if let runningApp = NSRunningApplication(processIdentifier: pid), !runningApp.isTerminated {
+                runningApp.activate()
+            }
+            _ = focusTextElement(in: pid)
+            Thread.sleep(forTimeInterval: 0.12)
+        } else {
+            _ = focusTextElement(in: pid)
+            Thread.sleep(forTimeInterval: 0.015)
+        }
         return postCommandV(to: pid)
     }
 
@@ -504,7 +582,7 @@ class KeyListenerService {
             } else {
                 event.post(tap: .cghidEventTap)
             }
-            usleep(20_000)
+            usleep(8_000)
         }
         return true
     }
@@ -515,7 +593,19 @@ class KeyListenerService {
         case 36: return "Return"
         case 48: return "Tab"
         case 51: return "Backspace"
+        case 117: return "Delete"
         case 53: return "Escape"
+        case 50: return "`"
+        case 27: return "-"
+        case 24: return "="
+        case 33: return "["
+        case 30: return "]"
+        case 42: return "\\"
+        case 41: return ";"
+        case 39: return "'"
+        case 43: return ","
+        case 47: return "."
+        case 44: return "/"
         case 122: return "F1"
         case 120: return "F2"
         case 99: return "F3"
@@ -623,7 +713,20 @@ func keyCodeForName(_ name: String) -> Int64? {
     case "space": return 49
     case "return", "enter": return 36
     case "tab": return 48
+    case "backspace": return 51
+    case "delete": return 117
     case "escape", "esc": return 53
+    case "`", "backquote": return 50
+    case "-", "minus": return 27
+    case "=", "equal": return 24
+    case "[", "bracketleft": return 33
+    case "]", "bracketright": return 30
+    case "\\", "backslash": return 42
+    case ";", "semicolon": return 41
+    case "'", "quote": return 39
+    case ",", "comma": return 43
+    case ".", "period": return 47
+    case "/", "slash": return 44
     case "f1": return 122
     case "f2": return 120
     case "f3": return 99
@@ -684,6 +787,45 @@ extension Array where Element == String {
     }
 }
 
+struct PasteDaemonRequest: Codable {
+    let id: String
+    let pid: Int32?
+    let app: String?
+    let bundleId: String?
+    let text: String?
+}
+
+if CommandLine.arguments.contains("--paste-daemon") {
+    // Persistent paste worker WITHOUT a CGEventTap: avoids macOS event-tap drop AND eliminates per-paste spawn latency (~60ms).
+    KeyListenerService.shared.sendJSON(["event": "paste_daemon_ready"])
+    let selfPid = ProcessInfo.processInfo.processIdentifier
+    while let line = readLine() {
+        guard let data = line.data(using: .utf8),
+              let req = try? JSONDecoder().decode(PasteDaemonRequest.self, from: data) else {
+            continue
+        }
+        var targetPid: Int32 = req.pid ?? 0
+        if targetPid <= 0, let bundle = req.bundleId, !bundle.isEmpty,
+           let match = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundle && $0.processIdentifier != selfPid }) {
+            targetPid = match.processIdentifier
+        }
+        if targetPid <= 0, let appName = req.app, !appName.isEmpty,
+           let match = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == appName && $0.processIdentifier != selfPid }) {
+            targetPid = match.processIdentifier
+        }
+        if targetPid <= 0,
+           let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != selfPid,
+           front.localizedName != "OpenHandy",
+           front.localizedName != "Electron" {
+            targetPid = front.processIdentifier
+        }
+        let ok = KeyListenerService.shared.deliverText(req.text ?? "", to: targetPid)
+        KeyListenerService.shared.sendJSON(["id": req.id, "ok": ok])
+    }
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--paste") {
     var pastePid: Int32 = 0
     var pasteApp = ""
@@ -696,9 +838,17 @@ if CommandLine.arguments.contains("--paste") {
             pasteApp = args[i + 1]
         }
     }
+    let selfPid = ProcessInfo.processInfo.processIdentifier
     if pastePid <= 0, !pasteApp.isEmpty,
-       let match = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == pasteApp }) {
+       let match = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == pasteApp && $0.processIdentifier != selfPid }) {
         pastePid = match.processIdentifier
+    }
+    if pastePid <= 0,
+       let front = NSWorkspace.shared.frontmostApplication,
+       front.processIdentifier != selfPid,
+       front.localizedName != "OpenHandy",
+       front.localizedName != "Electron" {
+        pastePid = front.processIdentifier
     }
     let pastedText = String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8) ?? ""
     let ok = KeyListenerService.shared.deliverText(pastedText, to: pastePid)
@@ -716,12 +866,16 @@ DispatchQueue.global(qos: .userInitiated).async {
                 }
             } else if msg.cmd == "start_recording" {
                 DispatchQueue.main.async {
+                    KeyListenerService.shared.pendingRecordModifier = nil
+                    KeyListenerService.shared.recordedOtherKeyDuringCapture = false
                     KeyListenerService.shared.isRecordingActive = true
                     KeyListenerService.shared.sendJSON(["event": "recording_started"])
                 }
             } else if msg.cmd == "stop_recording" {
                 DispatchQueue.main.async {
                     KeyListenerService.shared.isRecordingActive = false
+                    KeyListenerService.shared.pendingRecordModifier = nil
+                    KeyListenerService.shared.recordedOtherKeyDuringCapture = false
                     KeyListenerService.shared.sendJSON(["event": "recording_stopped"])
                 }
             } else if msg.cmd == "paste" {

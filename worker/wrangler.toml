@@ -1,10 +1,16 @@
 name = "openhandy-ai-worker"
 main = "src/index.ts"
-compatibility_date = "2024-09-23"
+compatibility_date = "2026-12-01"
 # Set your Cloudflare Account ID here or export CLOUDFLARE_ACCOUNT_ID in your environment
 # account_id = "your-account-id-here"
+
+# Optional: protect this endpoint by setting a secret:
+#   npx wrangler secret put WORKER_AUTH_TOKEN
 
 # Cloudflare Workers AI Binding
 # This allows serverless GPU execution of Whisper STT and Llama 3.3 LLM directly on Cloudflare edge
 [ai]
 binding = "AI"
+
+[observability]
+enabled = true

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  typecheck-build-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check Renderer, Electron & Cloudflare Worker
+        run: |
+          ./node_modules/.bin/tsc -p tsconfig.json --noEmit
+          ./node_modules/.bin/tsc -p tsconfig.electron.json --noEmit
+          ./node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution bundler --lib ES2022,DOM --skipLibCheck worker/src/index.ts
+
+      - name: Build Native Swift Helpers, Renderer & Electron
+        run: npm run build
+
+      - name: Run Pipeline & Edge-Case Tests
+        run: npm test

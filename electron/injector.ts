@@ -1,14 +1,56 @@
-import { clipboard } from 'electron';
-import { exec } from 'child_process';
+import { clipboard, NativeImage } from 'electron';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
-export interface PasteTarget {
+export interface TargetAppSnapshot {
   app: string | null;
   pid: number;
   bundleId: string | null;
+}
+
+export interface PasteTarget extends TargetAppSnapshot {
   text: string;
+}
+
+interface SavedClipboard {
+  text: string;
+  html: string;
+  rtf: string;
+  image: NativeImage;
+  hasImage: boolean;
+}
+
+function captureClipboard(): SavedClipboard {
+  const image = clipboard.readImage();
+  return {
+    text: clipboard.readText(),
+    html: clipboard.readHTML(),
+    rtf: clipboard.readRTF(),
+    image,
+    hasImage: !image.isEmpty(),
+  };
+}
+
+function restoreClipboard(saved: SavedClipboard) {
+  try {
+    if (saved.hasImage) {
+      clipboard.writeImage(saved.image);
+      return;
+    }
+    const payload: Electron.Data = {};
+    if (saved.text) payload.text = saved.text;
+    if (saved.html) payload.html = saved.html;
+    if (saved.rtf) payload.rtf = saved.rtf;
+    if (Object.keys(payload).length > 0) {
+      clipboard.write(payload);
+    } else {
+      clipboard.clear();
+    }
+  } catch {
+    // Ignore restore failure
+  }
 }
 
 export class TextInjector {
@@ -24,21 +66,49 @@ export class TextInjector {
   public setFrontmostApp(name: string | null, pid?: number, bundleId?: string | null) {
     const trimmed = name?.trim() || '';
     if (trimmed === 'OpenHandy' || trimmed === 'Electron') return;
-    if (trimmed) this.lastActiveApp = trimmed;
-    if (pid && pid > 0) this.lastPid = pid;
-    if (bundleId && bundleId.trim()) this.lastBundleId = bundleId.trim();
+    if (!trimmed && (!pid || pid <= 0) && !bundleId?.trim()) return;
+
+    // Replace all fields together so a new app name never inherits a stale PID from an earlier app
+    this.lastActiveApp = trimmed || null;
+    this.lastPid = pid && pid > 0 ? pid : 0;
+    this.lastBundleId = bundleId?.trim() || null;
+  }
+
+  public snapshotTarget(): TargetAppSnapshot {
+    return {
+      app: this.lastActiveApp,
+      pid: this.lastPid,
+      bundleId: this.lastBundleId,
+    };
   }
 
   /**
-   * Captures the name of the currently focused macOS application
+   * Captures the name, UNIX PID, and bundle ID of the currently focused macOS application.
    */
-  public async captureFrontmostApp(): Promise<string | null> {
+  public async captureFrontmostApp(): Promise<TargetAppSnapshot | null> {
     try {
-      const script = `tell application "System Events" to get name of first application process whose frontmost is true`;
-      const { stdout } = await execAsync(`osascript -e '${script}'`);
-      const appName = stdout.trim();
-      this.lastActiveApp = appName;
-      return appName;
+      const script = [
+        'tell application "System Events"',
+        'set p to first application process whose frontmost is true',
+        'set appName to name of p',
+        'set appPid to unix id of p',
+        'set appBundle to ""',
+        'try',
+        '  set appBundle to bundle identifier of p',
+        'end try',
+        'return appName & tab & (appPid as string) & tab & appBundle',
+        'end tell',
+      ].join('\n');
+
+      const { stdout } = await execFileAsync('osascript', ['-e', script], { timeout: 1500 });
+      const [appName = '', pidRaw = '', bundleId = ''] = stdout.trim().split('\t');
+      const trimmed = appName.trim();
+      const pid = Number(pidRaw) || 0;
+      if (!trimmed || trimmed === 'OpenHandy' || trimmed === 'Electron') {
+        return this.snapshotTarget();
+      }
+      this.setFrontmostApp(trimmed, pid, bundleId.trim() || null);
+      return this.snapshotTarget();
     } catch (e) {
       console.warn('Could not capture frontmost app:', e);
       return null;
@@ -46,41 +116,47 @@ export class TextInjector {
   }
 
   /**
-   * Injects the text into the active application and manages clipboard behavior
+   * Injects the text into the active application and manages clipboard behavior.
    */
-  public async pasteText(text: string, options: { autoPaste: boolean; copyToClipboard: boolean }): Promise<boolean> {
+  public async pasteText(
+    text: string,
+    options: { autoPaste: boolean; copyToClipboard: boolean },
+    targetSnapshot?: TargetAppSnapshot
+  ): Promise<boolean> {
     if (!text || text.trim() === '') return false;
 
-    const previousClipboard = options.copyToClipboard ? null : clipboard.readText();
+    // If neither autoPaste nor copyToClipboard is enabled, do not clobber user's clipboard
+    if (!options.autoPaste && !options.copyToClipboard) {
+      return false;
+    }
+
+    const previousClipboard = options.copyToClipboard ? null : captureClipboard();
+    const target = targetSnapshot || this.snapshotTarget();
 
     try {
-      // 1. Put the text onto clipboard for the paste operation
       clipboard.writeText(text);
 
       if (options.autoPaste) {
         if (this.nativePaste) {
           const pasted = await this.nativePaste({
-            app: this.lastActiveApp,
-            pid: this.lastPid,
-            bundleId: this.lastBundleId,
+            app: target.app,
+            pid: target.pid,
+            bundleId: target.bundleId,
             text,
           });
           if (pasted) {
             if (!options.copyToClipboard && previousClipboard !== null) {
-              setTimeout(() => {
-                try { clipboard.writeText(previousClipboard); } catch { /* ignore */ }
-              }, 350);
+              setTimeout(() => restoreClipboard(previousClipboard), 350);
             }
             return true;
           }
         }
-
         return false;
       }
 
       return true;
     } catch (err) {
-      console.error('Failed to paste text via AppleScript:', err);
+      console.error('Failed to paste text:', err);
       return false;
     }
   }
@@ -90,6 +166,7 @@ export class TextInjector {
    */
   public async checkAccessibilityPermission(): Promise<boolean> {
     try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
       const { systemPreferences } = require('electron');
       return systemPreferences.isTrustedAccessibilityClient(false);
     } catch {
@@ -102,7 +179,9 @@ export class TextInjector {
    */
   public async openAccessibilitySettings(): Promise<void> {
     try {
-      await execAsync('open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"');
+      await execFileAsync('open', [
+        'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+      ]);
     } catch (e) {
       console.error('Failed to open Accessibility settings', e);
     }

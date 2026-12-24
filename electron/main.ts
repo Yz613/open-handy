@@ -1,16 +1,32 @@
-import { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, nativeImage, NativeImage, shell, systemPreferences, session } from 'electron';
+import { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, screen, nativeImage, NativeImage, shell, systemPreferences, session, clipboard } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
-import { exec, execFile, spawn, ChildProcess } from 'child_process';
-import { AppStore, cleanSpeechLocally } from './store';
-import { TextInjector } from './injector';
-import { loadEnvFiles } from './env';
-import { transcribeAudio, sttProviderConfigured, STTResult, createVercelLiveSession, VercelLiveTranscriptionSession } from './providers/stt';
+import * as crypto from 'crypto';
+import { execFile, spawn, ChildProcess } from 'child_process';
+import { AppStore, cleanSpeechLocally, applyVocabularyAndSnippets, DEFAULT_SETTINGS } from './store';
+import { TextInjector, TargetAppSnapshot } from './injector';
+import { loadEnvFiles, gatewayApiKey, hasEnvGatewayApiKey } from './env';
+import {
+  transcribeAudio,
+  sttProviderConfigured,
+  STTResult,
+  createVercelLiveSession,
+  VercelLiveTranscriptionSession,
+} from './providers/stt';
 import { processWithLLM } from './providers/llm';
 import { testProviderConnection } from './providers/tester';
-import { HUDState, DictationRecord, AppSettings } from './providers/types';
+import {
+  accountHealth,
+  buildSettingsForAccount,
+  buildSttExecutionPlan,
+  resolveContextMatch,
+  shouldSkipCloudLlmForShortUtterance,
+  estimateDictationCostUsd,
+  prewarmProviderConnections,
+} from './providers/router';
+import { HUDState, DictationRecord, AppSettings, ProviderAccount } from './providers/types';
 
 loadEnvFiles();
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -20,6 +36,13 @@ let hudWindow: BrowserWindow | null = null;
 let settingsWindow: BrowserWindow | null = null;
 let isQuitting = false;
 let keylistenerProcess: ChildProcess | null = null;
+let keylistenerStdoutBuf = '';
+
+// Persistent paste daemon (eliminates ~60ms process spawn on every paste)
+let pasteDaemonProcess: ChildProcess | null = null;
+let pasteDaemonReady = false;
+let pasteDaemonStdoutBuf = '';
+const pendingDaemonPastes = new Map<string, (ok: boolean) => void>();
 
 const store = new AppStore();
 const injector = new TextInjector();
@@ -27,9 +50,13 @@ const injector = new TextInjector();
 let isRecording = false;
 let recordingStartTime = 0;
 let recordingTimer: NodeJS.Timeout | null = null;
+let hudDismissTimer: NodeJS.Timeout | null = null;
+let trayRebuildTimer: NodeJS.Timeout | null = null;
 let hudReady = false;
 let queuedHUDState: HUDState | null = null;
 let hudWantsRecording = false;
+let hudStartPayload: { liveStream?: boolean; deviceId?: string; compressRestAudio?: boolean } = {};
+let latestLiveCaption = '';
 let nativeListenerReady = false;
 let keylistenerFailures = 0;
 let pendingPaste: ((ok: boolean) => void) | null = null;
@@ -37,11 +64,11 @@ let recordingToken = 0;
 let accessibilityWarned = false;
 let activeLiveSession: VercelLiveTranscriptionSession | null = null;
 let liveFinishPromise: Promise<STTResult> | null = null;
+let activeRecordingTarget: TargetAppSnapshot | null = null;
 let hudDisplayId: number | null = null;
 let trayIdleIcon: NativeImage | null = null;
 let trayRecordingIcon: NativeImage | null = null;
 
-// Ensure single instance lock so clicking the app in Applications focuses the existing instance
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
@@ -54,56 +81,103 @@ if (!gotTheLock) {
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
 
 const TRAY_IDLE_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAhUlEQVR4nO2VSQ7AIAwDY6v//zK9V1QkxBFCMFfCxCwCs8vpIDm/ZV0QNE45aYuhePWe8XQAKdTqboA4tMXw+ABP4VPrmsudjqBV1HIw3tu60VEgUk+L4VmZ/C/ATwPPpRzWwCH5NvbiclMtjNbC5mgqHyYD9IJMuWiLwU6XsATWaC8b8QJzLA8x5euh8wAAAABJRU5ErkJggg==';
-
 const TRAY_RECORDING_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAoUlEQVR4nO2WOQ6AIBBFZ344kNZyfK31RlpqjOAsEGLkVSbyF4KARJ3O32GLaJ+GPWm4bCpPLhVsLYIa4ZrxqBGu0aFWuFSPmuESn+ByntfzOY4mCzbN/hp8J1PkaWeAGgO1Ijd7yXt3gcLgewXiy9eu3A2gxrDrIFKcA6nLKZAH4+EjXgJW3u0WH3jE3nBRAU8JiQ4lzSzjmRr/E3Y61JoDxbY+l9zw4b0AAAAASUVORK5CYII=';
+
+function resolveProjectDir(): string {
+  const candidates = [path.resolve(__dirname, '..'), process.cwd()];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'package.json'))) return dir;
+  }
+  return app.isPackaged ? path.resolve(process.resourcesPath, '../..') : path.resolve(__dirname, '..');
+}
+
+function openDirInEditor(dir: string) {
+  const tryEditor = (cmd: string, onFail: () => void) => {
+    execFile(cmd, [dir], (err) => {
+      if (err) onFail();
+    });
+  };
+  tryEditor('cursor', () => {
+    tryEditor('code', () => {
+      void shell.openPath(dir);
+    });
+  });
+}
 
 function createTrayIcon(recording: boolean = false): NativeImage {
   if (recording) {
     if (!trayRecordingIcon) {
-      trayRecordingIcon = nativeImage
-        .createFromDataURL(TRAY_RECORDING_DATA_URL)
-        .resize({ width: 18, height: 18 });
+      trayRecordingIcon = nativeImage.createFromDataURL(TRAY_RECORDING_DATA_URL).resize({ width: 18, height: 18 });
     }
     return trayRecordingIcon;
   }
   if (!trayIdleIcon) {
-    trayIdleIcon = nativeImage
-      .createFromDataURL(TRAY_IDLE_DATA_URL)
-      .resize({ width: 18, height: 18 });
+    trayIdleIcon = nativeImage.createFromDataURL(TRAY_IDLE_DATA_URL).resize({ width: 18, height: 18 });
     trayIdleIcon.setTemplateImage(true);
   }
   return trayIdleIcon;
 }
 
+function scheduleTrayMenuUpdate() {
+  if (trayRebuildTimer) clearTimeout(trayRebuildTimer);
+  trayRebuildTimer = setTimeout(() => {
+    trayRebuildTimer = null;
+    updateTrayMenu();
+  }, 250);
+}
+
 function updateTrayMenu() {
   if (!tray) return;
+  if (trayRebuildTimer) {
+    clearTimeout(trayRebuildTimer);
+    trayRebuildTimer = null;
+  }
 
   tray.setImage(createTrayIcon(isRecording));
 
   const settings = store.getSettings();
-  const activePreset = settings.presets.find(p => p.id === settings.activePresetId) || settings.presets[0];
+  const activePreset = settings.presets.find((p) => p.id === settings.activePresetId) || settings.presets[0];
+  const activeProfile = settings.profiles.find((p) => p.id === settings.activeProfileId) || settings.profiles[0];
 
   const usage = store.getUsageStats();
   const usageDisplay = usage.totalMinutes >= 1
     ? `${usage.totalMinutes}m (${usage.totalDictations} dictations)`
     : `${usage.totalSeconds}s (${usage.totalDictations} dictations)`;
 
-  const contextMenu = Menu.buildFromTemplate([
+  const projectDir = resolveProjectDir();
+  const isDevWorkspace = !app.isPackaged && fs.existsSync(path.join(projectDir, 'package.json'));
+
+  const menuTemplate: Electron.MenuItemConstructorOptions[] = [
     {
       label: isRecording ? '⏹ Stop Dictation' : '🎙 Start Dictation',
-      accelerator: settings.hotkey,
+      accelerator: isModifierHotkey(settings.hotkey) ? undefined : settings.hotkey,
       click: () => toggleRecording(),
     },
     { type: 'separator' },
     {
+      label: `Profile: ${activeProfile?.name || 'Personal'}`,
+      submenu: settings.profiles.map((profile) => ({
+        label: profile.name,
+        type: 'radio',
+        checked: profile.id === settings.activeProfileId,
+        click: () => {
+          const updated = store.applyProfile(profile.id);
+          updateTrayMenu();
+          hudWindow?.webContents.send('settings-changed', updated);
+          settingsWindow?.webContents.send('settings-changed', updated);
+        },
+      })),
+    },
+    {
       label: `Mode: ${activePreset?.name || 'Raw'}`,
-      submenu: settings.presets.map(preset => ({
+      submenu: settings.presets.map((preset) => ({
         label: preset.name,
         type: 'radio',
         checked: preset.id === settings.activePresetId,
         click: () => {
-          store.updateSettings({ activePresetId: preset.id });
+          const updated = store.updateSettings({ activePresetId: preset.id });
           updateTrayMenu();
+          settingsWindow?.webContents.send('settings-changed', updated);
         },
       })),
     },
@@ -134,37 +208,30 @@ function updateTrayMenu() {
         settingsWindow?.webContents.send('settings-changed', store.getSettings());
       },
     },
-    { type: 'separator' },
-    {
-      label: '✏️ Edit Source Code...',
-      click: () => {
-        const projectDir = '/Users/yehudazahler/Projects/Personal/STT';
-        exec(`cursor "${projectDir}" || code "${projectDir}" || open "${projectDir}"`);
-      },
-    },
-    {
-      label: '📁 Open Project Folder...',
-      click: () => {
-        shell.openPath('/Users/yehudazahler/Projects/Personal/STT');
-      },
-    },
-    { type: 'separator' },
-    {
-      label: 'Quit OpenHandy',
-      accelerator: 'CommandOrControl+Q',
-      click: () => app.quit(),
-    },
-  ]);
+  ];
 
-  tray.setContextMenu(contextMenu);
+  if (isDevWorkspace) {
+    menuTemplate.push(
+      { type: 'separator' },
+      { label: '✏️ Edit Source Code...', click: () => openDirInEditor(projectDir) },
+      { label: '📁 Open Project Folder...', click: () => { void shell.openPath(projectDir); } }
+    );
+  }
+
+  menuTemplate.push(
+    { type: 'separator' },
+    { label: 'Quit OpenHandy', accelerator: 'CommandOrControl+Q', click: () => app.quit() }
+  );
+
+  tray.setContextMenu(Menu.buildFromTemplate(menuTemplate));
 }
 
 function hudBounds() {
   const cursor = screen.getCursorScreenPoint();
   const display = screen.getDisplayNearestPoint(cursor);
   const area = display.workArea;
-  const hudWidth = 440;
-  const hudHeight = 120;
+  const hudWidth = 500;
+  const hudHeight = 128;
   return {
     x: Math.round(area.x + (area.width - hudWidth) / 2),
     y: Math.round(area.y + area.height - hudHeight - 16),
@@ -236,7 +303,7 @@ function createHUDWindow() {
       hudWindow?.webContents.send('hud-state-change', queuedHUDState);
     }
     if (hudWantsRecording) {
-      hudWindow?.webContents.send('start-recording');
+      hudWindow?.webContents.send('start-recording', hudStartPayload);
     }
   });
 
@@ -262,10 +329,10 @@ function openSettingsWindow(initialTab: string = 'general') {
   }
 
   settingsWindow = new BrowserWindow({
-    width: 940,
-    height: 680,
-    minWidth: 840,
-    minHeight: 560,
+    width: 980,
+    height: 700,
+    minWidth: 860,
+    minHeight: 580,
     title: 'OpenHandy Settings',
     titleBarStyle: 'hiddenInset',
     vibrancy: 'sidebar',
@@ -308,7 +375,7 @@ const MODIFIER_HOTKEYS = [
 
 function isModifierHotkey(hotkey: string): boolean {
   if (!hotkey) return false;
-  return MODIFIER_HOTKEYS.some(m => m.toLowerCase() === hotkey.toLowerCase().trim());
+  return MODIFIER_HOTKEYS.some((m) => m.toLowerCase() === hotkey.toLowerCase().trim());
 }
 
 function getAppBundlePath(): string {
@@ -327,7 +394,6 @@ function getAppBundlePath(): string {
 
 function setLaunchAtLogin(enabled: boolean) {
   const isMac = process.platform === 'darwin';
-
   try {
     const bundlePath = getAppBundlePath();
     app.setLoginItemSettings({
@@ -344,7 +410,8 @@ function setLaunchAtLogin(enabled: boolean) {
       const bundlePath = getAppBundlePath();
       if (enabled) {
         if (bundlePath && fs.existsSync(bundlePath)) {
-          const script = `tell application "System Events"\nif not (exists (login item "OpenHandy")) then\nmake new login item at end with properties {path:"${bundlePath}", hidden:false, name:"OpenHandy"}\nend if\nend tell`;
+          const escapedPath = bundlePath.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+          const script = `tell application "System Events"\nif not (exists (login item "OpenHandy")) then\nmake new login item at end with properties {path:"${escapedPath}", hidden:false, name:"OpenHandy"}\nend if\nend tell`;
           execFile('osascript', ['-e', script], (err) => {
             if (err) console.warn('Could not add login item via AppleScript:', err.message);
           });
@@ -391,20 +458,27 @@ function initNativeKeyListener() {
   const args = ['--key', settings.hotkey, '--mode', settings.hotkeyMode];
 
   try {
+    keylistenerStdoutBuf = '';
     keylistenerProcess = spawn(exePath, args, { stdio: ['pipe', 'pipe', 'inherit'] });
 
     keylistenerProcess.stdout?.on('data', (chunk: Buffer) => {
-      const lines = chunk.toString().split('\n').filter(Boolean);
-      for (const line of lines) {
-        try {
-          const msg = JSON.parse(line);
-          handleKeyListenerMessage(msg);
-        } catch (_) {}
+      keylistenerStdoutBuf += chunk.toString('utf8');
+      let nlIndex = keylistenerStdoutBuf.indexOf('\n');
+      while (nlIndex !== -1) {
+        const line = keylistenerStdoutBuf.slice(0, nlIndex).trim();
+        keylistenerStdoutBuf = keylistenerStdoutBuf.slice(nlIndex + 1);
+        if (line) {
+          try {
+            handleKeyListenerMessage(JSON.parse(line));
+          } catch (_) { /* ignore */ }
+        }
+        nlIndex = keylistenerStdoutBuf.indexOf('\n');
       }
     });
 
     keylistenerProcess.on('exit', (code) => {
       keylistenerProcess = null;
+      keylistenerStdoutBuf = '';
       nativeListenerReady = false;
       if (pendingPaste) {
         pendingPaste(false);
@@ -421,16 +495,97 @@ function initNativeKeyListener() {
   }
 }
 
+function initPasteDaemon() {
+  if (pasteDaemonProcess) return;
+  const exePath = getKeylistenerPath();
+  if (!fs.existsSync(exePath)) return;
+
+  try {
+    pasteDaemonStdoutBuf = '';
+    pasteDaemonProcess = spawn(exePath, ['--paste-daemon'], { stdio: ['pipe', 'pipe', 'ignore'] });
+
+    pasteDaemonProcess.stdout?.on('data', (chunk: Buffer) => {
+      pasteDaemonStdoutBuf += chunk.toString('utf8');
+      let nl = pasteDaemonStdoutBuf.indexOf('\n');
+      while (nl !== -1) {
+        const line = pasteDaemonStdoutBuf.slice(0, nl).trim();
+        pasteDaemonStdoutBuf = pasteDaemonStdoutBuf.slice(nl + 1);
+        if (line) {
+          try {
+            const msg = JSON.parse(line);
+            if (msg.event === 'paste_daemon_ready') {
+              pasteDaemonReady = true;
+            } else if (typeof msg.id === 'string') {
+              const resolver = pendingDaemonPastes.get(msg.id);
+              if (resolver) {
+                pendingDaemonPastes.delete(msg.id);
+                resolver(Boolean(msg.ok));
+              }
+            }
+          } catch { /* ignore */ }
+        }
+        nl = pasteDaemonStdoutBuf.indexOf('\n');
+      }
+    });
+
+    pasteDaemonProcess.on('exit', () => {
+      pasteDaemonProcess = null;
+      pasteDaemonReady = false;
+      pasteDaemonStdoutBuf = '';
+      for (const [, resolve] of pendingDaemonPastes) {
+        resolve(false);
+      }
+      pendingDaemonPastes.clear();
+      if (!isQuitting) {
+        setTimeout(() => initPasteDaemon(), 1000);
+      }
+    });
+  } catch (err) {
+    console.warn('Failed to start paste daemon:', err);
+  }
+}
+
 function requestNativePaste(target: { app: string | null; pid: number; bundleId: string | null; text: string }): Promise<boolean> {
+  // Fast path: persistent paste daemon (0ms spawn overhead)
+  if (pasteDaemonReady && pasteDaemonProcess && pasteDaemonProcess.stdin?.writable) {
+    return new Promise((resolve) => {
+      const id = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        if (pendingDaemonPastes.delete(id)) {
+          resolve(false);
+        }
+      }, 2500);
+
+      pendingDaemonPastes.set(id, (ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      });
+
+      try {
+        pasteDaemonProcess!.stdin!.write(
+          JSON.stringify({
+            id,
+            pid: target.pid || 0,
+            app: target.app || '',
+            bundleId: target.bundleId || '',
+            text: target.text || '',
+          }) + '\n'
+        );
+      } catch {
+        clearTimeout(timer);
+        pendingDaemonPastes.delete(id);
+        resolve(false);
+      }
+    });
+  }
+
+  // Fallback: one-shot helper spawn
   return new Promise((resolve) => {
     const exePath = getKeylistenerPath();
     if (!fs.existsSync(exePath)) {
       resolve(false);
       return;
     }
-    // A second copy of the helper inserts into the app that had the cursor.
-    // The long-running copy owns the keyboard tap, and events it posts never
-    // reach other apps. stdio ignore also dropped the target pid's text.
     const child = spawn(exePath, ['--paste', String(target.pid || 0), '--app', target.app || ''], {
       stdio: ['pipe', 'ignore', 'ignore'],
     });
@@ -455,6 +610,8 @@ function handleKeyListenerMessage(msg: any) {
     nativeListenerReady = true;
     keylistenerFailures = 0;
     globalShortcut.unregisterAll();
+    const current = store.getSettings();
+    updateNativeKeyListener(current.hotkey, current.hotkeyMode);
     return;
   }
 
@@ -466,7 +623,7 @@ function handleKeyListenerMessage(msg: any) {
         status: 'error',
         message: msg.message || 'Enable Accessibility for OpenHandy, then try again.',
       });
-      setTimeout(() => setHUDState({ status: 'idle' }), 4200);
+      scheduleHUDIdle(4200, recordingToken);
     }
     return;
   }
@@ -498,29 +655,25 @@ function handleKeyListenerMessage(msg: any) {
 
 function registerGlobalHotkey(targetHotkey?: string): { success: boolean; error?: string } {
   const settings = store.getSettings();
-  const hotkeyToTest = targetHotkey || settings.hotkey;
+  const hotkeyToTest = targetHotkey !== undefined ? targetHotkey : settings.hotkey;
   if (!hotkeyToTest || !hotkeyToTest.trim()) {
     globalShortcut.unregisterAll();
     updateNativeKeyListener('', settings.hotkeyMode);
     return { success: true };
   }
 
-  // 1. If it's a standalone modifier key (like LeftControl, RightControl, Fn, LeftOption)
   if (isModifierHotkey(hotkeyToTest)) {
     globalShortcut.unregisterAll();
     updateNativeKeyListener(hotkeyToTest, settings.hotkeyMode);
-    console.log(`Native modifier hotkey activated: ${hotkeyToTest}`);
     return { success: true };
   }
 
-  // The native listener owns both modifier keys and chords, including hold-to-talk.
-  // globalShortcut cannot see key-up, so it is only a fallback when the helper is down.
   if (nativeListenerReady && keylistenerProcess) {
+    globalShortcut.unregisterAll();
     updateNativeKeyListener(hotkeyToTest, settings.hotkeyMode);
     return { success: true };
   }
 
-  // 2. Standard accelerator shortcut (e.g. Alt+Space, Control+Space)
   const normalized = hotkeyToTest
     .replace(/Option/gi, 'Alt')
     .replace(/Cmd/gi, 'CommandOrControl')
@@ -529,9 +682,7 @@ function registerGlobalHotkey(targetHotkey?: string): { success: boolean; error?
 
   try {
     globalShortcut.unregisterAll();
-    const success = globalShortcut.register(normalized, () => {
-      toggleRecording();
-    });
+    const success = globalShortcut.register(normalized, () => toggleRecording());
 
     if (!success) {
       if (settings.hotkey && settings.hotkey !== normalized) {
@@ -548,21 +699,10 @@ function registerGlobalHotkey(targetHotkey?: string): { success: boolean; error?
         error: `macOS could not register "${hotkeyToTest}". This shortcut may already be reserved by macOS (e.g. Spotlight) or another app.`,
       };
     } else {
-      console.log(`Global hotkey registered: ${normalized}`);
       updateNativeKeyListener(normalized, settings.hotkeyMode);
       return { success: true };
     }
   } catch (err: any) {
-    console.error('Error registering global shortcut:', err);
-    if (settings.hotkey && settings.hotkey !== normalized) {
-      try {
-        if (isModifierHotkey(settings.hotkey)) {
-          updateNativeKeyListener(settings.hotkey, settings.hotkeyMode);
-        } else {
-          globalShortcut.register(settings.hotkey, () => toggleRecording());
-        }
-      } catch (_) {}
-    }
     return {
       success: false,
       error: `Invalid shortcut format: ${err.message || 'Please use a valid combination.'}`,
@@ -582,10 +722,10 @@ function revealHUD() {
   if (!visible || displayChanged) {
     const area = display.workArea;
     hudWindow.setBounds({
-      x: Math.round(area.x + (area.width - 440) / 2),
-      y: Math.round(area.y + area.height - 120 - 16),
-      width: 440,
-      height: 120,
+      x: Math.round(area.x + (area.width - 500) / 2),
+      y: Math.round(area.y + area.height - 128 - 16),
+      width: 500,
+      height: 128,
     });
   }
   if (!visible) {
@@ -596,7 +736,25 @@ function revealHUD() {
   hudWindow.moveTop();
 }
 
+function clearHUDDismissTimer() {
+  if (hudDismissTimer) {
+    clearTimeout(hudDismissTimer);
+    hudDismissTimer = null;
+  }
+}
+
+function scheduleHUDIdle(delayMs: number, expectedToken?: number) {
+  clearHUDDismissTimer();
+  hudDismissTimer = setTimeout(() => {
+    hudDismissTimer = null;
+    if (isRecording) return;
+    if (expectedToken !== undefined && recordingToken !== expectedToken) return;
+    setHUDState({ status: 'idle' });
+  }, delayMs);
+}
+
 function setHUDState(state: HUDState) {
+  clearHUDDismissTimer();
   queuedHUDState = state;
   if (!hudWindow || hudWindow.isDestroyed()) return;
 
@@ -612,41 +770,97 @@ function setHUDState(state: HUDState) {
   }
 }
 
-function notifyHUD(channel: 'start-recording' | 'stop-recording' | 'cancel-recording') {
-  if (channel === 'start-recording') hudWantsRecording = true;
-  if (channel === 'stop-recording' || channel === 'cancel-recording') hudWantsRecording = false;
-  if (hudWindow && hudReady && !hudWindow.webContents.isLoading()) {
-    hudWindow.webContents.send(channel);
+function notifyHUD(
+  channel: 'start-recording' | 'stop-recording' | 'cancel-recording',
+  payload?: { liveStream?: boolean; deviceId?: string; compressRestAudio?: boolean }
+) {
+  if (channel === 'start-recording') {
+    hudWantsRecording = true;
+    hudStartPayload = payload || {};
   }
+  if (channel === 'stop-recording' || channel === 'cancel-recording') {
+    hudWantsRecording = false;
+    hudStartPayload = {};
+  }
+  if (hudWindow && hudReady && !hudWindow.webContents.isLoading()) {
+    if (channel === 'start-recording') {
+      hudWindow.webContents.send(channel, hudStartPayload);
+    } else {
+      hudWindow.webContents.send(channel);
+    }
+  }
+}
+
+function canUseCompressedRestAudio(settings: AppSettings): boolean {
+  if (!settings.compressRestAudio) return false;
+  if (!sttProviderConfigured(settings)) return false; // macOS localstt requires WAV
+  if (settings.activeSttProvider === 'local') return false;
+  // Classic Cloudflare @cf/openai/whisper expects raw WAV/PCM; turbo accepts base64 any format
+  if (
+    settings.activeSttProvider === 'cloudflare' &&
+    !(settings.cloudflare.sttModel || '').toLowerCase().includes('turbo')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function startRecording(fromApp?: string, pid?: number, bundleId?: string) {
   if (isRecording) return;
   isRecording = true;
   recordingToken += 1;
+  const token = recordingToken;
+  latestLiveCaption = '';
 
   if (activeLiveSession) {
     activeLiveSession.cancel();
     activeLiveSession = null;
   }
   liveFinishPromise = null;
-  activeLiveSession = createVercelLiveSession(store.getSettings());
+
+  const settings = store.getSettings();
+  const plan = buildSttExecutionPlan(settings, store, accountHealth);
+  const primarySettings = plan[0]?.settings || settings;
+
+  // Speculatively warm DNS + TCP + TLS 1.3 while the user is speaking (0ms handshake on stop)
+  prewarmProviderConnections(primarySettings);
+
+  activeLiveSession = createVercelLiveSession(primarySettings, (partialText) => {
+    if (!isRecording || recordingToken !== token || !settings.liveCaptions) return;
+    latestLiveCaption = partialText;
+    const elapsed = Math.floor((Date.now() - recordingStartTime) / 1000);
+    setHUDState({ status: 'listening', elapsedSeconds: elapsed, partialText });
+  });
 
   if ((fromApp && fromApp.trim()) || (pid && pid > 0) || (bundleId && bundleId.trim())) {
     injector.setFrontmostApp(fromApp || null, pid, bundleId);
+    activeRecordingTarget = injector.snapshotTarget();
   } else {
-    void injector.captureFrontmostApp();
+    activeRecordingTarget = injector.snapshotTarget();
+    void injector.captureFrontmostApp().then((snap) => {
+      if (snap && recordingToken === token) {
+        activeRecordingTarget = snap;
+      }
+    });
   }
 
   recordingStartTime = Date.now();
   setHUDState({ status: 'listening', elapsedSeconds: 0 });
-  notifyHUD('start-recording');
+  notifyHUD('start-recording', {
+    liveStream: Boolean(activeLiveSession),
+    deviceId: settings.audioInputDeviceId || '',
+    compressRestAudio: !activeLiveSession && canUseCompressedRestAudio(primarySettings),
+  });
 
   if (recordingTimer) clearInterval(recordingTimer);
   recordingTimer = setInterval(() => {
-    if (!isRecording) return;
+    if (!isRecording || recordingToken !== token) return;
     const elapsed = Math.floor((Date.now() - recordingStartTime) / 1000);
-    setHUDState({ status: 'listening', elapsedSeconds: elapsed });
+    setHUDState({
+      status: 'listening',
+      elapsedSeconds: elapsed,
+      partialText: latestLiveCaption || undefined,
+    });
   }, 1000);
 
   updateTrayMenu();
@@ -670,7 +884,7 @@ function stopRecording() {
     if (recordingToken !== token || isRecording) return;
     if (queuedHUDState?.status === 'transcribing' && queuedHUDState.providerName === 'audio') {
       setHUDState({ status: 'error', message: 'No audio was captured. Allow microphone access and try again.' });
-      setTimeout(() => setHUDState({ status: 'idle' }), 3200);
+      scheduleHUDIdle(3200, token);
     }
   }, 5000);
 }
@@ -679,6 +893,8 @@ function cancelRecording() {
   if (!isRecording) return;
   isRecording = false;
   recordingToken += 1;
+  activeRecordingTarget = null;
+  latestLiveCaption = '';
 
   if (activeLiveSession) {
     activeLiveSession.cancel();
@@ -704,28 +920,43 @@ function toggleRecording() {
   }
 }
 
-function transcribeLocally(audioBuffer: Buffer): Promise<STTResult> {
+async function transcribeLocally(audioBuffer: Buffer): Promise<STTResult> {
   const exe = getHelperPath('localstt');
   if (!fs.existsSync(exe)) {
-    return Promise.reject(new Error('Add an API key in Settings. On-device transcription is unavailable.'));
+    throw new Error('Add an API key in Settings. On-device transcription is unavailable.');
   }
 
-  const tmp = path.join(os.tmpdir(), `openhandy-${Date.now()}.wav`);
-  fs.writeFileSync(tmp, audioBuffer);
+  const tmp = path.join(os.tmpdir(), `openhandy-${crypto.randomUUID()}.wav`);
+  await fs.promises.writeFile(tmp, audioBuffer);
 
   return new Promise((resolve, reject) => {
     const child = spawn(exe, [tmp], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    const cleanup = () => fs.unlink(tmp, () => {});
+    let settled = false;
+    const cleanup = () => { fs.unlink(tmp, () => {}); };
+
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill('SIGKILL'); } catch (_) {}
+      cleanup();
+      reject(new Error('On-device speech recognition timed out.'));
+    }, 45_000);
 
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
     child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
     child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
       cleanup();
       reject(err);
     });
     child.on('close', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
       cleanup();
       const line = stdout.trim().split('\n').filter(Boolean).pop() || '';
       try {
@@ -735,8 +966,8 @@ function transcribeLocally(audioBuffer: Buffer): Promise<STTResult> {
           return;
         }
         resolve({
-          text: parsed.text || '',
-          provider: 'custom',
+          text: (parsed.text || '').trim(),
+          provider: 'local',
           model: 'macOS Speech',
         });
       } catch {
@@ -746,19 +977,276 @@ function transcribeLocally(audioBuffer: Buffer): Promise<STTResult> {
   });
 }
 
+function getActiveLlmModelName(s: AppSettings): string | undefined {
+  switch (s.activeLlmProvider) {
+    case 'azure': return s.azure.llmDeployment;
+    case 'vercel': return s.vercel.llmModel;
+    case 'groq': return s.groq.llmModel;
+    case 'openai': return s.openai.llmModel;
+    case 'anthropic': return s.anthropic.model;
+    case 'gemini': return s.gemini.model;
+    case 'openrouter': return s.openrouter.model;
+    case 'cloudflare': return s.cloudflare.llmModel;
+    case 'custom': return s.custom.llmModel;
+    default: return undefined;
+  }
+}
+
+function resolveLlmSettings(baseSettings: AppSettings, overrideProvider?: AppSettings['activeLlmProvider']): AppSettings {
+  let effective = overrideProvider
+    ? { ...baseSettings, activeLlmProvider: overrideProvider }
+    : baseSettings;
+
+  if (effective.activeLlmAccountId && !overrideProvider) {
+    const acct = effective.accounts.find((a) => a.id === effective.activeLlmAccountId && a.enabled);
+    if (acct) {
+      effective = buildSettingsForAccount(effective, acct, store.getAccountSecret(acct.id), 'llm');
+    }
+  }
+  return effective;
+}
+
+async function runDictationPipeline(params: {
+  audioBuffer: Buffer;
+  mimeType: string;
+  durationSeconds: number;
+  jobToken: number;
+  jobTarget: TargetAppSnapshot;
+  liveSession?: VercelLiveTranscriptionSession | null;
+  pendingFinish?: Promise<STTResult> | null;
+  overrideAccountId?: string;
+  skipPaste?: boolean;
+  saveOnFailure?: boolean;
+}): Promise<{ text: string; record: DictationRecord }> {
+  const {
+    audioBuffer,
+    mimeType,
+    durationSeconds,
+    jobToken,
+    jobTarget,
+    liveSession,
+    pendingFinish,
+    overrideAccountId,
+    skipPaste = false,
+    saveOnFailure = true,
+  } = params;
+
+  const pipelineStart = Date.now();
+  const settings = store.getSettings();
+  const canUpdateHUD = () => !skipPaste && !isRecording && recordingToken === jobToken;
+
+  // Context-aware app matching (selects ideal preset/LLM/account for focused app)
+  const contextMatch = resolveContextMatch(jobTarget, settings);
+  const preferredAccountId = overrideAccountId || contextMatch.accountId;
+  const plan = buildSttExecutionPlan(settings, store, accountHealth, preferredAccountId);
+
+  // 1. Transcription Stage with Multi-Account Health-Aware Failover
+  const sttStart = Date.now();
+  let sttResult: STTResult | null = null;
+  let usedAccountId: string | undefined;
+  let usedAccountLabel: string | undefined;
+  let lastSttError: Error | null = null;
+
+  // First try active live WebSocket session if present
+  if (pendingFinish || liveSession) {
+    const primary = plan[0];
+    if (canUpdateHUD()) {
+      setHUDState({ status: 'transcribing', providerName: primary?.accountLabel || settings.activeSttProvider.toUpperCase() });
+    }
+    try {
+      sttResult = await (pendingFinish ?? liveSession!.finish(4500));
+      usedAccountId = primary?.accountId;
+      usedAccountLabel = primary?.accountLabel;
+      if (primary) accountHealth.recordSuccess(primary.key);
+    } catch (liveErr: any) {
+      console.warn('Live WebSocket transcription fallback to buffer:', liveErr);
+    }
+  }
+
+  // Execute ordered plan with automatic cross-account failover
+  if (!sttResult) {
+    for (const candidate of plan) {
+      const isLocal = candidate.provider === 'local' || !sttProviderConfigured(candidate.settings);
+      if (canUpdateHUD()) {
+        setHUDState({
+          status: 'transcribing',
+          providerName: isLocal ? 'this Mac' : candidate.accountLabel,
+        });
+      }
+
+      try {
+        if (isLocal) {
+          sttResult = await transcribeLocally(audioBuffer);
+        } else {
+          sttResult = await transcribeAudio(audioBuffer, mimeType, candidate.settings);
+        }
+        usedAccountId = candidate.accountId;
+        usedAccountLabel = isLocal ? 'Apple macOS Speech' : candidate.accountLabel;
+        accountHealth.recordSuccess(candidate.key);
+        break;
+      } catch (err: any) {
+        lastSttError = err instanceof Error ? err : new Error(String(err));
+        accountHealth.recordFailure(candidate.key, lastSttError.message);
+        console.warn(`STT candidate "${candidate.accountLabel}" failed:`, lastSttError.message);
+        if (!settings.autoFailover) break;
+      }
+    }
+  }
+
+  if (!sttResult) {
+    const errMsg = lastSttError?.message || 'Transcription failed';
+    if (saveOnFailure) {
+      store.saveFailedAudio(audioBuffer, {
+        durationSeconds,
+        mimeType,
+        error: errMsg.slice(0, 180),
+        provider: plan[0]?.accountLabel || settings.activeSttProvider,
+        targetApp: jobTarget.app || undefined,
+      });
+      if (settingsWindow && !settingsWindow.isDestroyed()) {
+        settingsWindow.webContents.send('failed-audio-updated', store.getFailedAudios());
+      }
+    }
+    throw lastSttError || new Error(errMsg);
+  }
+
+  const sttMs = Date.now() - sttStart;
+  const rawTranscript = sttResult.text.trim();
+  if (!rawTranscript) {
+    throw new Error('No speech was detected.');
+  }
+
+  // 2. Post-Processing Stage (Smart Short-Utterance Routing + LLM + Local Polisher + Dictionary/Snippets)
+  const llmStart = Date.now();
+  let finalText = rawTranscript;
+  const activePreset =
+    settings.presets.find((p) => p.id === contextMatch.presetId) ||
+    settings.presets.find((p) => p.id === settings.activePresetId) ||
+    settings.presets[0];
+
+  const llmSettings = resolveLlmSettings(settings, contextMatch.llmProvider);
+  let actualLlmProvider = llmSettings.activeLlmProvider;
+
+  if (activePreset && activePreset.id !== 'raw') {
+    const skipCloudForSpeed = shouldSkipCloudLlmForShortUtterance(rawTranscript, activePreset, settings);
+    if (llmSettings.activeLlmProvider !== 'none' && !skipCloudForSpeed) {
+      if (canUpdateHUD()) {
+        setHUDState({
+          status: 'polishing',
+          providerName: llmSettings.activeLlmProvider.toUpperCase(),
+          presetName: activePreset.name,
+        });
+      }
+      try {
+        const llmResult = await processWithLLM(rawTranscript, activePreset, llmSettings);
+        const polished = llmResult.text.trim();
+        finalText = polished || cleanSpeechLocally(rawTranscript);
+      } catch (llmErr) {
+        console.warn('LLM post-processing failed, falling back to local speech cleanup:', llmErr);
+        actualLlmProvider = 'none';
+        finalText = cleanSpeechLocally(rawTranscript);
+      }
+    } else {
+      actualLlmProvider = 'none';
+      finalText = cleanSpeechLocally(rawTranscript);
+    }
+  } else {
+    actualLlmProvider = 'none';
+  }
+
+  // Always apply deterministic Personal Dictionary replacements & spoken macros
+  finalText = applyVocabularyAndSnippets(finalText, settings.vocabulary, settings.snippets);
+  const llmMs = Date.now() - llmStart;
+
+  // 3. Inject Text (Persistent Paste Daemon)
+  const pasteStart = Date.now();
+  let pasteSuccess = false;
+  if (!skipPaste) {
+    if (canUpdateHUD() && hudWindow && !hudWindow.isDestroyed()) {
+      hudWindow.hide();
+    }
+    pasteSuccess = await injector.pasteText(
+      finalText,
+      { autoPaste: settings.autoPaste, copyToClipboard: settings.copyToClipboard },
+      jobTarget
+    );
+  } else {
+    clipboard.writeText(finalText);
+  }
+  const pasteMs = Date.now() - pasteStart;
+  const totalMs = Date.now() - pipelineStart;
+
+  const roundedDuration = Math.max(1, Math.round(durationSeconds));
+  const record: DictationRecord = {
+    id: `rec_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    timestamp: Date.now(),
+    durationSeconds: roundedDuration,
+    rawTranscript,
+    finalOutput: finalText,
+    sttProvider: sttResult.provider,
+    sttModel: sttResult.model,
+    llmProvider: actualLlmProvider,
+    llmModel: actualLlmProvider === 'none' ? undefined : getActiveLlmModelName(llmSettings),
+    presetId: activePreset?.id || 'clean',
+    presetName: activePreset?.name || 'Clean & Polish',
+    charCount: finalText.length,
+    wordCount: finalText.split(/\s+/).filter(Boolean).length,
+    accountId: usedAccountId,
+    accountLabel: usedAccountLabel,
+    targetApp: jobTarget.app || undefined,
+    detectedLanguage: sttResult.detectedLanguage,
+    timings: { sttMs, llmMs, pasteMs, totalMs },
+    estimatedCostUsd: estimateDictationCostUsd(sttResult.provider, sttResult.model, roundedDuration),
+  };
+
+  if (canUpdateHUD()) {
+    const preview = finalText.length > 38 ? finalText.slice(0, 38) + '...' : finalText;
+    if (settings.autoPaste && pasteSuccess) {
+      setHUDState({ status: 'pasted', previewText: preview });
+    } else if (settings.copyToClipboard || settings.autoPaste) {
+      setHUDState({ status: 'copied', previewText: preview });
+    } else {
+      setHUDState({ status: 'idle' });
+    }
+    if (settings.autoPaste || settings.copyToClipboard) {
+      scheduleHUDIdle(1800, jobToken);
+    }
+  }
+
+  setImmediate(() => {
+    store.addHistoryRecord(record);
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send('history-updated', record);
+      settingsWindow.webContents.send('usage-updated', store.getUsageStats());
+    }
+    updateTrayMenu();
+  });
+
+  return { text: finalText, record };
+}
+
 // IPC Handlers
 function setupIPCHandlers() {
   ipcMain.handle('get-settings', () => store.getSettings());
 
   ipcMain.handle('update-settings', (_event, partial) => {
     const updated = store.updateSettings(partial);
-    if (partial.hotkey || partial.hotkeyMode) {
+    if (partial.hotkey !== undefined || partial.hotkeyMode !== undefined) {
       registerGlobalHotkey(updated.hotkey);
     }
     if (typeof partial.openAtLogin === 'boolean') {
       setLaunchAtLogin(partial.openAtLogin);
     }
-    updateTrayMenu();
+    if (
+      partial.activePresetId !== undefined ||
+      partial.hotkey !== undefined ||
+      partial.openAtLogin !== undefined ||
+      partial.activeProfileId !== undefined
+    ) {
+      updateTrayMenu();
+    } else {
+      scheduleTrayMenuUpdate();
+    }
     hudWindow?.webContents.send('settings-changed', updated);
     settingsWindow?.webContents.send('settings-changed', updated);
     return updated;
@@ -767,7 +1255,6 @@ function setupIPCHandlers() {
   ipcMain.handle('set-hotkey', (_event, newHotkey: string) => {
     const regResult = registerGlobalHotkey(newHotkey);
     if (regResult.success) {
-      // Normalize before saving if standard, or keep identifier if modifier
       const normalized = isModifierHotkey(newHotkey)
         ? newHotkey.trim()
         : newHotkey
@@ -777,10 +1264,11 @@ function setupIPCHandlers() {
             .trim();
       const updated = store.updateSettings({ hotkey: normalized });
       updateTrayMenu();
+      hudWindow?.webContents.send('settings-changed', updated);
+      settingsWindow?.webContents.send('settings-changed', updated);
       return { success: true, hotkey: normalized, settings: updated };
-    } else {
-      return { success: false, error: regResult.error };
     }
+    return { success: false, error: regResult.error };
   });
 
   ipcMain.on('start-recording-hotkey', () => {
@@ -795,9 +1283,43 @@ function setupIPCHandlers() {
     }
   });
 
+  // Multi-Account Vault & Workspace Profiles
+  ipcMain.handle('upsert-account', (_event, account: ProviderAccount, secret?: string) => {
+    const updated = store.upsertAccount(account, secret);
+    settingsWindow?.webContents.send('settings-changed', updated);
+    return updated;
+  });
+
+  ipcMain.handle('delete-account', (_event, id: string) => {
+    const updated = store.deleteAccount(id);
+    settingsWindow?.webContents.send('settings-changed', updated);
+    return updated;
+  });
+
+  ipcMain.handle('test-account', async (_event, id: string) => {
+    const settings = store.getSettings();
+    const acct = settings.accounts.find((a) => a.id === id);
+    if (!acct) return { success: false, message: 'Account not found.' };
+    const overlay = buildSettingsForAccount(settings, acct, store.getAccountSecret(acct.id), 'stt');
+    return await testProviderConnection(acct.provider, overlay);
+  });
+
+  ipcMain.handle('get-account-health', () => accountHealth.getSnapshot());
+  ipcMain.handle('is-keychain-available', () => store.secrets.isKeychainAvailable());
+
+  ipcMain.handle('apply-profile', (_event, profileId: string) => {
+    const updated = store.applyProfile(profileId);
+    updateTrayMenu();
+    hudWindow?.webContents.send('settings-changed', updated);
+    settingsWindow?.webContents.send('settings-changed', updated);
+    return updated;
+  });
+
   ipcMain.handle('test-provider', async (_event, provider) => {
     return await testProviderConnection(provider, store.getSettings());
   });
+
+  ipcMain.handle('has-env-gateway-key', () => hasEnvGatewayApiKey());
 
   ipcMain.handle('get-history', () => store.getHistory());
   ipcMain.handle('clear-history', () => {
@@ -809,6 +1331,73 @@ function setupIPCHandlers() {
     updateTrayMenu();
   });
 
+  // Re-process an existing dictation's raw transcript through a different preset
+  ipcMain.handle('reprocess-dictation', async (_event, recordId: string, presetId: string) => {
+    try {
+      const settings = store.getSettings();
+      const record = store.getHistory().find((r) => r.id === recordId);
+      if (!record) return { success: false, error: 'Dictation record not found.' };
+      const preset = settings.presets.find((p) => p.id === presetId);
+      if (!preset) return { success: false, error: 'Preset not found.' };
+
+      let text = record.rawTranscript;
+      if (preset.id !== 'raw') {
+        const llmSettings = resolveLlmSettings(settings);
+        if (llmSettings.activeLlmProvider !== 'none') {
+          const llmRes = await processWithLLM(record.rawTranscript, preset, llmSettings);
+          text = llmRes.text.trim() || cleanSpeechLocally(record.rawTranscript);
+        } else {
+          text = cleanSpeechLocally(record.rawTranscript);
+        }
+      }
+      text = applyVocabularyAndSnippets(text, settings.vocabulary, settings.snippets);
+      clipboard.writeText(text);
+      return { success: true, text };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Re-processing failed' };
+    }
+  });
+
+  // Failed-Audio Recovery Queue
+  ipcMain.handle('get-failed-audios', () => store.getFailedAudios());
+
+  ipcMain.handle('retry-failed-audio', async (_event, id: string, overrideAccountId?: string) => {
+    const loaded = store.readFailedAudioBuffer(id);
+    if (!loaded) return { success: false, error: 'Saved audio file not found.' };
+    try {
+      const result = await runDictationPipeline({
+        audioBuffer: loaded.buffer,
+        mimeType: loaded.record.mimeType,
+        durationSeconds: loaded.record.durationSeconds,
+        jobToken: recordingToken,
+        jobTarget: { app: loaded.record.targetApp || null, pid: 0, bundleId: null },
+        overrideAccountId,
+        skipPaste: true,
+        saveOnFailure: false,
+      });
+      store.removeFailedAudio(id);
+      if (settingsWindow && !settingsWindow.isDestroyed()) {
+        settingsWindow.webContents.send('failed-audio-updated', store.getFailedAudios());
+      }
+      return { success: true, text: result.text };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Retry failed' };
+    }
+  });
+
+  ipcMain.handle('dismiss-failed-audio', (_event, id: string) => {
+    store.removeFailedAudio(id);
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.webContents.send('failed-audio-updated', store.getFailedAudios());
+    }
+  });
+
+  ipcMain.handle('copy-text', (_event, text: string) => {
+    if (typeof text !== 'string') return false;
+    clipboard.writeText(text);
+    return true;
+  });
+
   ipcMain.handle('get-usage-stats', () => store.getUsageStats());
   ipcMain.handle('reset-usage-stats', () => {
     const updated = store.resetUsageStats();
@@ -818,25 +1407,21 @@ function setupIPCHandlers() {
 
   ipcMain.handle('check-accessibility', () => injector.checkAccessibilityPermission());
   ipcMain.handle('open-accessibility-settings', () => injector.openAccessibilitySettings());
+  ipcMain.handle('get-project-dir', () => resolveProjectDir());
+  ipcMain.handle('open-project-folder', () => { void shell.openPath(resolveProjectDir()); });
+  ipcMain.handle('open-in-editor', () => { openDirInEditor(resolveProjectDir()); });
 
-  ipcMain.handle('open-project-folder', () => {
-    const projectDir = '/Users/yehudazahler/Projects/Personal/STT';
-    shell.openPath(projectDir);
-  });
-
-  ipcMain.handle('open-in-editor', () => {
-    const projectDir = '/Users/yehudazahler/Projects/Personal/STT';
-    exec(`cursor "${projectDir}" || code "${projectDir}" || open "${projectDir}"`);
-  });
-
-  ipcMain.on('trigger-toggle-recording', () => {
-    toggleRecording();
-  });
+  ipcMain.on('trigger-toggle-recording', () => toggleRecording());
+  ipcMain.on('trigger-cancel-recording', () => cancelRecording());
 
   ipcMain.on('recording-error', (_event, message: string) => {
     isRecording = false;
     hudWantsRecording = false;
+    hudStartPayload = {};
+    latestLiveCaption = '';
     recordingToken += 1;
+    const token = recordingToken;
+    activeRecordingTarget = null;
     if (activeLiveSession) {
       activeLiveSession.cancel();
       activeLiveSession = null;
@@ -848,18 +1433,16 @@ function setupIPCHandlers() {
     }
     const text = (message || 'Recording failed').slice(0, 140);
     setHUDState({ status: 'error', message: text });
-    setTimeout(() => setHUDState({ status: 'idle' }), 3200);
+    scheduleHUDIdle(3200, token);
     updateTrayMenu();
   });
 
-  // Live 16kHz PCM audio streaming from renderer for zero-wait WebSocket STT
   ipcMain.on('stream-audio-chunk', (_event, pcm16Buffer: ArrayBuffer) => {
-    if (activeLiveSession && pcm16Buffer && pcm16Buffer.byteLength > 0) {
+    if (isRecording && activeLiveSession && pcm16Buffer && pcm16Buffer.byteLength > 0) {
       activeLiveSession.pushPcmChunk(Buffer.from(pcm16Buffer));
     }
   });
 
-  // Fired once the mic graph has stopped, before the renderer finishes encoding WAV.
   ipcMain.on('finish-live-audio', () => {
     if (!activeLiveSession || liveFinishPromise) return;
     const pending = activeLiveSession.finish(4500);
@@ -867,152 +1450,54 @@ function setupIPCHandlers() {
     liveFinishPromise = pending;
   });
 
-  // Process the recorded audio
   ipcMain.handle('process-audio', async (_event, arrayBuffer: ArrayBuffer, mimeType: string, durationSeconds: number) => {
-    const settings = store.getSettings();
+    const jobToken = recordingToken;
+    const jobTarget = activeRecordingTarget || injector.snapshotTarget();
     const audioBuffer = Buffer.from(arrayBuffer);
     const liveSession = activeLiveSession;
     const pendingFinish = liveFinishPromise;
     activeLiveSession = null;
     liveFinishPromise = null;
+    activeRecordingTarget = null;
+    latestLiveCaption = '';
 
-    if (audioBuffer.length < 1000) {
+    const canUpdateHUD = () => !isRecording && recordingToken === jobToken;
+
+    if (audioBuffer.length < 300) {
       liveSession?.cancel();
       pendingFinish?.catch(() => {});
-      setHUDState({ status: 'error', message: 'Recording too short or empty.' });
-      setTimeout(() => setHUDState({ status: 'idle' }), 2500);
+      if (canUpdateHUD()) {
+        setHUDState({ status: 'error', message: 'Recording too short or empty.' });
+        scheduleHUDIdle(2500, jobToken);
+      }
       return;
     }
 
     try {
-      // 1. Transcription stage
-      let sttResult: STTResult;
-      if (!sttProviderConfigured(settings)) {
-        liveSession?.cancel();
-        pendingFinish?.catch(() => {});
-        setHUDState({ status: 'transcribing', providerName: 'this Mac' });
-        sttResult = await transcribeLocally(audioBuffer);
-      } else {
-        setHUDState({ status: 'transcribing', providerName: settings.activeSttProvider.toUpperCase() });
-        if (pendingFinish || liveSession) {
-          try {
-            sttResult = await (pendingFinish ?? liveSession!.finish(4500));
-          } catch (liveErr) {
-            console.warn('Live WebSocket transcription fallback to buffer:', liveErr);
-            sttResult = await transcribeAudio(audioBuffer, mimeType, settings);
-          }
-        } else {
-          sttResult = await transcribeAudio(audioBuffer, mimeType, settings);
-        }
-      }
-      const rawTranscript = sttResult.text.trim();
-
-      if (!rawTranscript) {
-        setHUDState({ status: 'error', message: 'No speech was detected.' });
-        setTimeout(() => setHUDState({ status: 'idle' }), 2500);
-        return;
-      }
-
-      // 2. Post-Processing stage (LLM or fast local cleanup)
-      let finalText = rawTranscript;
-      const activePreset = settings.presets.find(p => p.id === settings.activePresetId) || settings.presets[0];
-
-      if (activePreset && activePreset.id !== 'raw') {
-        if (settings.activeLlmProvider !== 'none') {
-          setHUDState({
-            status: 'polishing',
-            providerName: settings.activeLlmProvider.toUpperCase(),
-            presetName: activePreset.name,
-          });
-
-          try {
-            const llmResult = await processWithLLM(rawTranscript, activePreset, settings);
-            const polished = llmResult.text.trim();
-            finalText = polished || cleanSpeechLocally(rawTranscript);
-          } catch (llmErr) {
-            console.warn('LLM post-processing failed, falling back to local speech cleanup:', llmErr);
-            finalText = cleanSpeechLocally(rawTranscript);
-          }
-        } else {
-          // Fast deterministic local cleanup (removes ums, uhs, stutters) when no LLM is enabled
-          finalText = cleanSpeechLocally(rawTranscript);
-        }
-      }
-
-      // 3. Inject text (Auto-paste and/or clipboard copy)
-      if (hudWindow && !hudWindow.isDestroyed()) hudWindow.hide();
-      const pasteSuccess = await injector.pasteText(finalText, {
-        autoPaste: settings.autoPaste,
-        copyToClipboard: settings.copyToClipboard,
+      await runDictationPipeline({
+        audioBuffer,
+        mimeType,
+        durationSeconds,
+        jobToken,
+        jobTarget,
+        liveSession,
+        pendingFinish,
       });
-
-      function getActiveLlmModelName(s: AppSettings): string | undefined {
-        switch (s.activeLlmProvider) {
-          case 'azure': return s.azure.llmDeployment;
-          case 'vercel': return s.vercel.llmModel;
-          case 'groq': return s.groq.llmModel;
-          case 'openai': return s.openai.llmModel;
-          case 'anthropic': return s.anthropic.model;
-          case 'gemini': return s.gemini.model;
-          case 'openrouter': return s.openrouter.model;
-          case 'custom': return s.custom.llmModel;
-          default: return undefined;
-        }
-      }
-
-      // 4. Save to history
-      const record: DictationRecord = {
-        id: `rec_${Date.now()}`,
-        timestamp: Date.now(),
-        durationSeconds: Math.round(durationSeconds),
-        rawTranscript,
-        finalOutput: finalText,
-        sttProvider: settings.activeSttProvider,
-        sttModel: sttResult.model,
-        llmProvider: settings.activeLlmProvider,
-        llmModel: getActiveLlmModelName(settings),
-        presetId: activePreset.id,
-        presetName: activePreset.name,
-        charCount: finalText.length,
-        wordCount: finalText.split(/\s+/).filter(Boolean).length,
-      };
-      // 5. Visual HUD feedback before history persistence and the tray rebuild.
-      const preview = finalText.length > 35 ? finalText.slice(0, 35) + '...' : finalText;
-      if (settings.autoPaste && pasteSuccess) {
-        setHUDState({ status: 'pasted', previewText: preview });
-      } else {
-        setHUDState({ status: 'copied', previewText: preview });
-      }
-
-      setImmediate(() => {
-        store.addHistoryRecord(record);
-        if (settingsWindow && !settingsWindow.isDestroyed()) {
-          settingsWindow.webContents.send('history-updated', record);
-          settingsWindow.webContents.send('usage-updated', store.getUsageStats());
-        }
-        updateTrayMenu();
-      });
-
-      // Smooth dismiss
-      setTimeout(() => {
-        setHUDState({ status: 'idle' });
-      }, 1800);
     } catch (err: any) {
       console.error('Audio processing failed:', err);
-      const message = err.message || 'Processing failed';
-      setHUDState({ status: 'error', message: message.slice(0, 80) });
-      setTimeout(() => {
-        setHUDState({ status: 'idle' });
-      }, 3500);
+      const message = err?.message || 'Processing failed';
+      if (canUpdateHUD()) {
+        setHUDState({ status: 'error', message: message.slice(0, 120) });
+        scheduleHUDIdle(3500, jobToken);
+      }
     }
   });
 }
 
 // App Initialization
 app.whenReady().then(() => {
-  // Prevent dock icon clutter if desired, or keep as standard accessory
   if (process.platform === 'darwin') {
-    app.dock?.hide(); // Runs purely in the menu bar tray like Handy
+    app.dock?.hide();
   }
 
   tray = new Tray(createTrayIcon());
@@ -1020,7 +1505,7 @@ app.whenReady().then(() => {
   tray.on('click', () => openSettingsWindow('general'));
   tray.on('right-click', () => tray?.popUpContextMenu());
 
-  injector.setNativePaste((appName) => requestNativePaste(appName));
+  injector.setNativePaste((target) => requestNativePaste(target));
 
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
     callback(permission === 'media');
@@ -1041,55 +1526,64 @@ app.whenReady().then(() => {
   setupIPCHandlers();
   registerGlobalHotkey();
   initNativeKeyListener();
+  initPasteDaemon();
 
-  // Synchronize Launch at Login with OS
   const settings = store.getSettings();
   setLaunchAtLogin(settings.openAtLogin ?? true);
 
-  // If user hasn't configured any API key yet, open settings on first launch
+  const hasCustomConfigured = Boolean(
+    settings.custom.apiKey.trim() ||
+    (settings.custom.baseUrl.trim() && settings.custom.baseUrl.trim() !== DEFAULT_SETTINGS.custom.baseUrl) ||
+    settings.activeSttProvider === 'custom'
+  );
+  const hasAnyAccount = settings.accounts.some((a) => a.enabled && a.hasSecret);
   const hasAnyKey = Boolean(
-    settings.azure.apiKey ||
-    settings.groq.apiKey ||
-    settings.openai.apiKey ||
-    settings.gemini.apiKey ||
-    settings.anthropic.apiKey ||
-    settings.deepgram.apiKey ||
-    settings.vercel.apiKey ||
-    settings.cloudflare?.apiToken ||
-    settings.custom.baseUrl
+    hasAnyAccount ||
+    settings.azure.apiKey.trim() ||
+    settings.groq.apiKey.trim() ||
+    settings.openai.apiKey.trim() ||
+    settings.gemini.apiKey.trim() ||
+    settings.anthropic.apiKey.trim() ||
+    settings.deepgram.apiKey.trim() ||
+    gatewayApiKey(settings.vercel.apiKey) ||
+    settings.openrouter.apiKey.trim() ||
+    settings.cloudflare?.apiToken.trim() ||
+    hasCustomConfigured
   );
 
   if (!hasAnyKey) {
-    setTimeout(() => {
-      openSettingsWindow('providers');
-    }, 600);
+    setTimeout(() => openSettingsWindow('providers'), 600);
   }
 });
 
-app.on('activate', () => {
-  openSettingsWindow('general');
-});
+app.on('activate', () => openSettingsWindow('general'));
 
 app.on('before-quit', () => {
   isQuitting = true;
+  clearHUDDismissTimer();
+  if (recordingTimer) {
+    clearInterval(recordingTimer);
+    recordingTimer = null;
+  }
+  if (trayRebuildTimer) {
+    clearTimeout(trayRebuildTimer);
+    trayRebuildTimer = null;
+  }
+  if (activeLiveSession) {
+    activeLiveSession.cancel();
+    activeLiveSession = null;
+  }
+  store.flushSync();
   try { keylistenerProcess?.kill(); } catch (_) {}
+  try { pasteDaemonProcess?.kill(); } catch (_) {}
 });
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   try { keylistenerProcess?.kill(); } catch (_) {}
+  try { pasteDaemonProcess?.kill(); } catch (_) {}
 });
 
-app.on('window-all-closed', () => {
-  // Keep app running in menu bar
-});
-
-process.on('SIGTERM', () => {
-  app.quit();
-});
-
-process.on('SIGINT', () => {
-  app.quit();
-});
-
-
+app.on('window-all-closed', () => {});
+process.on('SIGTERM', () => app.quit());
+process.on('SIGINT', () => app.quit());

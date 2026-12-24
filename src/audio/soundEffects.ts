@@ -2,6 +2,7 @@
 
 let audioCtx: AudioContext | null = null;
 let soundEffectsEnabled = true;
+let suspendTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function setSoundEffectsEnabled(enabled: boolean) {
   soundEffectsEnabled = enabled;
@@ -12,13 +13,28 @@ export function isSoundEffectsEnabled(): boolean {
 }
 
 function getAudioContext(): AudioContext {
-  if (!audioCtx) {
+  if (!audioCtx || audioCtx.state === 'closed') {
     audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
   }
   if (audioCtx.state === 'suspended') {
-    audioCtx.resume();
+    audioCtx.resume().catch(() => {});
   }
+  scheduleIdleSuspend();
   return audioCtx;
+}
+
+/**
+ * Suspends the chime AudioContext shortly after playback finishes so macOS CoreAudio
+ * and Bluetooth headphones are not held awake indefinitely between dictations.
+ */
+function scheduleIdleSuspend(delayMs: number = 650) {
+  if (suspendTimer) clearTimeout(suspendTimer);
+  suspendTimer = setTimeout(() => {
+    suspendTimer = null;
+    if (audioCtx && audioCtx.state === 'running') {
+      audioCtx.suspend().catch(() => {});
+    }
+  }, delayMs);
 }
 
 export function playStartChime() {

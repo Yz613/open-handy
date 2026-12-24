@@ -1,6 +1,21 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { AppSettings, DictationRecord, PromptPreset, UsageStats, ProviderUsage } from './providers/types';
+import * as crypto from 'crypto';
+import {
+  AppSettings,
+  DictationRecord,
+  PromptPreset,
+  UsageStats,
+  ProviderUsage,
+  AccountUsage,
+  VocabularyEntry,
+  VoiceSnippet,
+  AppMatchRule,
+  ProviderAccount,
+  WorkspaceProfile,
+  FailedAudioRecord,
+} from './providers/types';
+import { SecretsVault } from './secrets';
 
 function getUserDataDir(): string {
   try {
@@ -145,11 +160,37 @@ export function formatListsLocally(text: string): string {
   return text;
 }
 
+const LEGITIMATE_DOUBLES = new Set([
+  'had',
+  'that',
+  'can',
+  'bye',
+  'ha',
+  'no',
+  'very',
+  'really',
+  'so',
+  'much',
+  'too',
+  'well',
+  'now',
+  'there',
+  'here',
+  'hey',
+  'oh',
+  'yes',
+  'yeah',
+  'okay',
+  'ok',
+]);
+
 /**
  * Fast, deterministic on-device speech cleanup and polishing:
- * - Strips filler words (um, uh, er, ah, you know, etc.)
- * - Strips immediate stutters & clipped speech false starts ("the the" -> "the", "twin- " -> "")
- * - Preserves compound words like "on-device" and "real-time"
+ * - Strips filler words (um, uh, er, ah, you know, etc.) while preserving real words (e.g. "ER")
+ * - Strips immediate stutters & clipped speech false starts ("the the the" -> "the", "twin- " -> "")
+ * - Preserves compound words ("on-device") and suspended hyphens ("pre- and post-processing")
+ * - Preserves legitimate English doubles ("had had", "that that") and non-filler "like" ("fruits, like apples")
+ * - Preserves intentional paragraph breaks and newlines
  * - Automatically formats spoken enumerations and list sequences into markdown lists
  * - Cleans commas, pauses, spaces, and punctuation artifacts
  * - Ensures proper capitalization after sentence boundaries
@@ -157,46 +198,77 @@ export function formatListsLocally(text: string): string {
 export function cleanSpeechLocally(text: string): string {
   if (!text || !text.trim()) return text;
 
-  let cleaned = text;
+  let cleaned = text.replace(/\r\n/g, '\n');
 
-  // 1. Spoken bullet points & dashes: "bullet: ...", "bullet point: ...", "dash: ..."
-  cleaned = cleaned.replace(/(?:^|[.!?\n]\s*)(?:bullet(?:\s+point)?|dash)\s*[,:\-]?\s+/gi, '\n- ');
+  // 1. Spoken editing commands: "new paragraph" and "new line"
+  cleaned = cleaned.replace(/[ \t]*[,.;:]?[ \t]*\bnew paragraph\b[ \t]*[,.:;]?[ \t]*/gi, '\n\n');
+  cleaned = cleaned.replace(/[ \t]*[,.;:]?[ \t]*\bnew line\b[ \t]*[,.:;]?[ \t]*/gi, '\n');
 
-  // 2. Remove standalone hesitation / filler words: um, uh, uhh, er, ah, hmm
-  cleaned = cleaned.replace(/\b(um|uh|uhh|ummm|er|err|ah|ahh|hmm|hm)\b[,\s]*/gi, '');
+  // 1b. Spoken explicit self-corrections: "scratch that" (drops preceding clause/sentence),
+  // "wait no" / "no wait" (drops immediately preceding short phrase/word before the cue)
+  cleaned = cleaned.replace(/[^.!?\n]+?,\s*\b(?:scratch that|never mind)\b[,.\s]*/gi, '');
+  cleaned = cleaned.replace(/\b[a-zA-Z0-9$€£:]+\s*,\s*\b(?:wait no|no wait)\b,?\s+/gi, '');
+
+  // 1c. Spoken bullet points & dashes: require explicit delimiter (:, ,, -) or "bullet point"
+  // so normal sentences like "Bullet trains in Japan..." or "Dash to the store" are preserved.
+  cleaned = cleaned.replace(
+    /(?:^|[.!?\n]\s*)(?:bullet\s+point\s*[,:\-]?\s+|(?:bullet|dash)\s*[,:\-]\s+)/gi,
+    '\n- '
+  );
+
+  // 2. Remove standalone hesitation / filler words: um+, uh+, hm+, ah+, err/er (lowercase/titlecase only so "ER" stays intact)
+  cleaned = cleaned.replace(/\b(?:u+m+|u+h+|h+m+|a+h+h)\b[ \t]*,?[ \t]*/gi, '');
+  cleaned = cleaned.replace(/\b(?:ah|er|err)\b[ \t]*,?[ \t]*/g, '');
+  cleaned = cleaned.replace(/(?:^|[.!?\n][ \t]*)(?:Ah|Er|Err)\b[ \t]*,[ \t]*/g, '$1');
 
   // 3. Remove filler "you know" when used parenthetically or as a hesitation pause
-  cleaned = cleaned.replace(/(?<!\b(?:as|do|did|if|don't|does|let|should|to)\s+)\b,\s*you know\b,?\s*/gi, ' ');
-  cleaned = cleaned.replace(/(?<!\b(?:as|do|did|if|don't|does|let|should|to)\s+)\byou know,\s*/gi, '');
+  cleaned = cleaned.replace(/(?<!\b(?:as|do|did|if|don't|does|let|should|to)\s+),\s*you know\b,?[ \t]*/gi, ' ');
+  cleaned = cleaned.replace(/(?<!\b(?:as|do|did|if|don't|does|let|should|to)\s+)\byou know,[ \t]*/gi, '');
 
-  // 4. Remove parenthetical filler "I mean"
-  cleaned = cleaned.replace(/(?:^|,\s*)\bI mean\b,?\s*/gi, ' ');
+  // 4. Remove filler "I mean" only at sentence start or parenthetically (", I mean,")
+  // so self-corrections like "Bob, I mean Sarah" are not corrupted into "Bob Sarah".
+  cleaned = cleaned.replace(/(?:^|[.!?\n][ \t]*)\bI mean\b,?[ \t]*/gi, '');
+  cleaned = cleaned.replace(/,\s*\bI mean\b,\s*/gi, ', ');
 
-  // 5. Remove filler "like" when isolated by pauses/commas (e.g. ", like," or "it was, like, 5")
-  cleaned = cleaned.replace(/,\s*like\b,?\s*/gi, ', ');
-  cleaned = cleaned.replace(/\s+like,\s*/gi, ' ');
+  // 5. Remove filler "like" ONLY when parenthetically isolated on both sides (", like,")
+  // or sentence-initial ("Like, ..."), never stripping "fruits, like apples" or "would like, if..."
+  cleaned = cleaned.replace(/,\s*like,\s*/gi, ' ');
+  cleaned = cleaned.replace(/(?:^|[.!?\n][ \t]*)like,[ \t]+/gi, '');
+  cleaned = cleaned.replace(
+    /(?<!\b(?:would|could|should|will|might|may|don't|doesn't|didn't|really|feel|feels|felt|look|looks|looked|sound|sounds|seem|seems|act|acts|just|more|most|something|anything|nothing|things|stuff))[ \t]+like,[ \t]+/gi,
+    ' '
+  );
 
   // 6. Clipped false-start words with trailing hyphens (e.g., "twin- the- the")
-  // Using lookahead \s+ ensures compound words like "on-device" or "real-time" are NOT stripped.
-  cleaned = cleaned.replace(/\b\w+-(?=\s+)/g, '');
+  // Lookahead ensures compound words ("on-device") and suspended hyphens ("pre- and post-") are preserved.
+  cleaned = cleaned.replace(/\b\w+-(?=[ \t]+(?!(?:and|or|to)\b))/gi, '');
 
-  // 7. Remove immediate duplicate words (stutters): "the the" -> "the", "it it" -> "it"
-  cleaned = cleaned.replace(/\b([a-zA-Z]+)\s+\1\b/gi, '$1');
-  cleaned = cleaned.replace(/\b([a-zA-Z]+),\s+\1\b/gi, '$1');
+  // 7. Remove immediate duplicate/triple words (stutters): "the the the" -> "the"
+  // while preserving valid English doubles like "had had", "that that".
+  cleaned = cleaned.replace(/\b([a-zA-Z]+)(?:[ \t]+\1)+\b/gi, (match, word: string) => {
+    if (LEGITIMATE_DOUBLES.has(word.toLowerCase())) return match;
+    return word;
+  });
+  cleaned = cleaned.replace(/\b([a-zA-Z]+)(?:,[ \t]+\1)+\b/gi, (match, word: string) => {
+    if (LEGITIMATE_DOUBLES.has(word.toLowerCase())) return match;
+    return word;
+  });
 
   // 8. Remove immediate 2-word phrase stutters: "it will, it will" -> "it will"
-  cleaned = cleaned.replace(/\b([a-zA-Z]+\s+[a-zA-Z]+)[,\s]+\1\b/gi, '$1');
+  cleaned = cleaned.replace(/\b([a-zA-Z]+[ \t]+[a-zA-Z]+)(?:,[ \t]+|[ \t]+)\1\b/gi, '$1');
 
-  // 9. Clean up awkward spaces and punctuation artifacts
-  cleaned = cleaned.replace(/\s{2,}/g, ' ');
-  cleaned = cleaned.replace(/\s+([.,!?;:])/g, '$1');
+  // 9. Clean up awkward horizontal spaces and punctuation artifacts while preserving newlines
+  cleaned = cleaned.replace(/[ \t]{2,}/g, ' ');
+  cleaned = cleaned.replace(/[ \t]+\n/g, '\n');
+  cleaned = cleaned.replace(/\n{3,}/g, '\n\n');
+  cleaned = cleaned.replace(/[ \t]+([.,!?;:])/g, '$1');
   cleaned = cleaned.replace(/,\s*,/g, ',');
   cleaned = cleaned.replace(/,\s*\./g, '.');
   cleaned = cleaned.replace(/^[,.\s]+/, '');
   cleaned = cleaned.replace(/[,;\s]+$/, '');
 
   // 10. Ensure capitalization after sentence boundaries (. ! ?) and newlines
-  cleaned = cleaned.replace(/(^|[.!?\n]\s+)([a-z])/g, (_m, prefix, letter) => prefix + letter.toUpperCase());
+  cleaned = cleaned.replace(/(^|[.!?\n][ \t]*)([a-z])/g, (_m, prefix, letter) => prefix + letter.toUpperCase());
 
   // 11. Format lists (ordinals, numbers, colon lead-ins, spoken bullets)
   cleaned = formatListsLocally(cleaned);
@@ -209,13 +281,111 @@ export function cleanSpeechLocally(text: string): string {
   return cleaned.trim();
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Applies deterministic Personal Dictionary canonical replacements (e.g. "Versacell" -> "Vercel")
+ * and Voice Snippets / macros (e.g. "my calendar link" -> "https://cal.com/...").
+ */
+export function applyVocabularyAndSnippets(
+  text: string,
+  vocabulary: VocabularyEntry[] = [],
+  snippets: VoiceSnippet[] = []
+): string {
+  if (!text || !text.trim()) return text;
+  let result = text;
+
+  // 1. Canonical vocabulary replacements (longest term first to avoid partial overlaps)
+  const replacementEntries = vocabulary
+    .filter((v) => v.term?.trim() && v.replacement?.trim())
+    .sort((a, b) => b.term.trim().length - a.term.trim().length);
+
+  for (const entry of replacementEntries) {
+    const pattern = new RegExp(`\\b${escapeRegExp(entry.term.trim())}\\b`, 'gi');
+    result = result.replace(pattern, entry.replacement!.trim());
+  }
+
+  // 2. Spoken snippets / macros (enabled only, longest trigger first)
+  const activeSnippets = snippets
+    .filter((s) => s.enabled && s.trigger?.trim() && s.expansion !== undefined)
+    .sort((a, b) => b.trigger.trim().length - a.trigger.trim().length);
+
+  for (const snippet of activeSnippets) {
+    const pattern = new RegExp(`\\b${escapeRegExp(snippet.trigger.trim())}\\b`, 'gi');
+    result = result.replace(pattern, snippet.expansion);
+  }
+
+  return result;
+}
+
 export function normalizeVercelBaseUrl(url: string | undefined): string {
   const value = (url || '').trim();
-  if (!value || value.includes('api.vercel.ai')) {
+  if (!value || value.includes('api.vercel.ai') || value.includes('gateway.ai.vercel.com')) {
     return 'https://ai-gateway.vercel.sh/v1';
   }
-  return value.replace(/\/$/, '');
+  return value.replace(/\/+$/, '');
 }
+
+export const DEFAULT_APP_RULES: AppMatchRule[] = [
+  {
+    id: 'rule_ide',
+    name: 'IDEs & Terminals',
+    appPattern: 'vscode|code|cursor|terminal|iterm|warp|xcode|zed',
+    presetId: 'code',
+    enabled: true,
+  },
+  {
+    id: 'rule_email',
+    name: 'Email Clients',
+    appPattern: 'com.apple.mail|superhuman|spark|outlook|mimestream',
+    presetId: 'email',
+    enabled: true,
+  },
+  {
+    id: 'rule_chat',
+    name: 'Chat & Messaging',
+    appPattern: 'slack|discord|messages|telegram|whatsapp|teams',
+    presetId: 'clean',
+    enabled: true,
+  },
+  {
+    id: 'rule_notes',
+    name: 'Notes & Knowledge Bases',
+    appPattern: 'obsidian|notion|com.apple.notes|craft|bear',
+    presetId: 'notes',
+    enabled: false,
+  },
+];
+
+export const DEFAULT_PROFILES: WorkspaceProfile[] = [
+  {
+    id: 'personal',
+    name: 'Personal',
+    description: 'Fast everyday dictation with your default cloud STT & polisher.',
+    activeSttProvider: 'groq',
+    activeLlmProvider: 'none',
+    activePresetId: 'clean',
+  },
+  {
+    id: 'work',
+    name: 'Work / Enterprise',
+    description: 'Enterprise-grade transcription & structured polishing.',
+    activeSttProvider: 'vercel',
+    activeLlmProvider: 'vercel',
+    activePresetId: 'clean',
+  },
+  {
+    id: 'offline',
+    name: 'Offline / Private',
+    description: '100% on-device macOS Speech + local polisher (zero cloud calls).',
+    activeSttProvider: 'local',
+    activeLlmProvider: 'none',
+    activePresetId: 'clean',
+    offlineOnly: true,
+  },
+];
 
 export const DEFAULT_SETTINGS: AppSettings = {
   hotkey: 'LeftControl',
@@ -228,6 +398,30 @@ export const DEFAULT_SETTINGS: AppSettings = {
   activeSttProvider: 'groq',
   activeLlmProvider: 'none',
 
+  // Phase 1
+  language: 'auto',
+  maiStyle: 'auto',
+  maiDiarization: false,
+  vocabulary: [],
+  snippets: [],
+  audioInputDeviceId: '',
+
+  // Phase 2
+  accounts: [],
+  activeSttAccountId: '',
+  activeLlmAccountId: '',
+  autoFailover: true,
+  failoverAccountIds: [],
+  profiles: DEFAULT_PROFILES,
+  activeProfileId: 'personal',
+
+  // Phase 3 & 4
+  compressRestAudio: true,
+  liveCaptions: true,
+  smartShortUtteranceSkipLlm: true,
+  appMatchingEnabled: false,
+  appRules: DEFAULT_APP_RULES,
+
   azure: {
     endpoint: '',
     apiKey: '',
@@ -238,7 +432,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   vercel: {
     baseUrl: 'https://ai-gateway.vercel.sh/v1',
     apiKey: '',
-    sttModel: 'microsoft/mai-transcribe-2',
+    sttModel: 'microsoft/mai-transcribe-2.5',
     llmModel: 'openai/gpt-4o'
   },
   groq: {
@@ -290,22 +484,48 @@ export interface StoredUsageData {
   totalDictations: number;
   totalWords: number;
   totalCharacters: number;
+  totalEstimatedCostUsd?: number;
   byProvider: Record<string, ProviderUsage>;
+  byAccount?: Record<string, AccountUsage>;
   lastDictationTimestamp?: number;
 }
 
+function atomicWriteFileSync(filePath: string, data: string, mode?: number): void {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, data, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8');
+  if (mode !== undefined) {
+    try { fs.chmodSync(tmpPath, mode); } catch { /* ignore on non-POSIX */ }
+  }
+  fs.renameSync(tmpPath, filePath);
+}
+
+async function atomicWriteFile(filePath: string, data: string, mode?: number): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  await fs.promises.writeFile(tmpPath, data, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8');
+  if (mode !== undefined) {
+    try { await fs.promises.chmod(tmpPath, mode); } catch { /* ignore on non-POSIX */ }
+  }
+  await fs.promises.rename(tmpPath, filePath);
+}
+
 export class AppStore {
+  public readonly secrets: SecretsVault;
+  private userDataDir: string;
   private configPath: string;
   private historyPath: string;
   private usagePath: string;
+  private failedAudioDir: string;
+  private failedAudioIndexPath: string;
   private settings: AppSettings;
   private history: DictationRecord[] = [];
   private usage: StoredUsageData;
+  private failedAudios: FailedAudioRecord[] = [];
   private historyQueue: Promise<void> = Promise.resolve();
   private usageQueue: Promise<void> = Promise.resolve();
 
-  constructor() {
-    const userData = getUserDataDir();
+  constructor(customDataDir?: string) {
+    const userData = customDataDir || getUserDataDir();
+    this.userDataDir = userData;
     if (!fs.existsSync(userData)) {
       try {
         fs.mkdirSync(userData, { recursive: true });
@@ -313,13 +533,17 @@ export class AppStore {
         console.error('Failed to create userData directory', err);
       }
     }
+    this.secrets = new SecretsVault(userData);
     this.configPath = path.join(userData, 'settings.json');
     this.historyPath = path.join(userData, 'history.json');
     this.usagePath = path.join(userData, 'usage.json');
+    this.failedAudioDir = path.join(userData, 'failed-audio');
+    this.failedAudioIndexPath = path.join(this.failedAudioDir, 'index.json');
 
     this.settings = this.loadSettings();
     this.history = this.loadHistory();
     this.usage = this.loadUsage();
+    this.failedAudios = this.loadFailedAudios();
   }
 
   private mergePresets(builtin: PromptPreset[], stored: PromptPreset[]): PromptPreset[] {
@@ -329,15 +553,16 @@ export class AppStore {
     for (const b of builtin) {
       const existing = stored.find(s => s.id === b.id);
       if (existing) {
-        if (existing.isBuiltIn !== false) {
+        if (existing.customized || existing.isBuiltIn === false) {
+          // Preserve user's intentional edits to a built-in preset across restarts
+          result.push({ ...b, ...existing });
+        } else {
           result.push({
             ...b,
             ...existing,
             description: b.description,
             systemPrompt: b.systemPrompt,
           });
-        } else {
-          result.push(existing);
         }
       } else {
         result.push(b);
@@ -353,35 +578,84 @@ export class AppStore {
     return result;
   }
 
+  private normalizeSettings(raw: Partial<AppSettings>, base: AppSettings): AppSettings {
+    const merged: AppSettings = {
+      ...base,
+      ...raw,
+      azure: { ...base.azure, ...(raw.azure || {}) },
+      vercel: {
+        ...base.vercel,
+        ...(raw.vercel || {}),
+      },
+      groq: { ...base.groq, ...(raw.groq || {}) },
+      openai: { ...base.openai, ...(raw.openai || {}) },
+      gemini: { ...base.gemini, ...(raw.gemini || {}) },
+      anthropic: { ...base.anthropic, ...(raw.anthropic || {}) },
+      deepgram: { ...base.deepgram, ...(raw.deepgram || {}) },
+      openrouter: { ...base.openrouter, ...(raw.openrouter || {}) },
+      cloudflare: { ...base.cloudflare, ...(raw.cloudflare || {}) },
+      custom: { ...base.custom, ...(raw.custom || {}) },
+      presets: raw.presets ? raw.presets : base.presets,
+      vocabulary: Array.isArray(raw.vocabulary) ? raw.vocabulary : base.vocabulary,
+      snippets: Array.isArray(raw.snippets) ? raw.snippets : base.snippets,
+      accounts: Array.isArray(raw.accounts) ? raw.accounts : base.accounts,
+      failoverAccountIds: Array.isArray(raw.failoverAccountIds) ? raw.failoverAccountIds : base.failoverAccountIds,
+      profiles: Array.isArray(raw.profiles) && raw.profiles.length > 0 ? raw.profiles : base.profiles,
+      appRules: Array.isArray(raw.appRules) ? raw.appRules : base.appRules,
+    };
+
+    // Hydrate `hasSecret` status from Keychain vault for every account
+    merged.accounts = merged.accounts.map((acc) => ({
+      ...acc,
+      hasSecret: this.secrets.hasSecret(`account:${acc.id}`),
+    }));
+
+    merged.vercel = {
+      ...merged.vercel,
+      baseUrl: normalizeVercelBaseUrl(merged.vercel.baseUrl || DEFAULT_SETTINGS.vercel.baseUrl),
+    };
+
+    // If a built-in preset is explicitly reset (`customized === false`), restore its built-in text
+    if (Array.isArray(raw.presets)) {
+      const builtinMap = new Map(BUILTIN_PRESETS.map(b => [b.id, b]));
+      merged.presets = merged.presets.map((p) => {
+        const builtin = builtinMap.get(p.id);
+        if (builtin && p.customized === false) {
+          return { ...builtin };
+        }
+        return p;
+      });
+    }
+
+    return merged;
+  }
+
   private loadSettings(): AppSettings {
     try {
       if (fs.existsSync(this.configPath)) {
         const data = fs.readFileSync(this.configPath, 'utf8');
         const parsed = JSON.parse(data);
-        return {
-          ...DEFAULT_SETTINGS,
-          ...parsed,
-          azure: { ...DEFAULT_SETTINGS.azure, ...(parsed.azure || {}) },
-          vercel: {
-            ...DEFAULT_SETTINGS.vercel,
-            ...(parsed.vercel || {}),
-            baseUrl: normalizeVercelBaseUrl(parsed.vercel?.baseUrl || DEFAULT_SETTINGS.vercel.baseUrl),
+        const migratedVercelStt =
+          !parsed.vercel?.sttModel || parsed.vercel.sttModel === 'microsoft/mai-transcribe-2'
+            ? DEFAULT_SETTINGS.vercel.sttModel
+            : parsed.vercel.sttModel;
+        const normalized = this.normalizeSettings(
+          {
+            ...parsed,
+            vercel: {
+              ...(parsed.vercel || {}),
+              sttModel: migratedVercelStt,
+            },
           },
-          groq: { ...DEFAULT_SETTINGS.groq, ...(parsed.groq || {}) },
-          openai: { ...DEFAULT_SETTINGS.openai, ...(parsed.openai || {}) },
-          gemini: { ...DEFAULT_SETTINGS.gemini, ...(parsed.gemini || {}) },
-          anthropic: { ...DEFAULT_SETTINGS.anthropic, ...(parsed.anthropic || {}) },
-          deepgram: { ...DEFAULT_SETTINGS.deepgram, ...(parsed.deepgram || {}) },
-          openrouter: { ...DEFAULT_SETTINGS.openrouter, ...(parsed.openrouter || {}) },
-          cloudflare: { ...DEFAULT_SETTINGS.cloudflare, ...(parsed.cloudflare || {}) },
-          custom: { ...DEFAULT_SETTINGS.custom, ...(parsed.custom || {}) },
-          presets: this.mergePresets(BUILTIN_PRESETS, parsed.presets || [])
-        };
+          DEFAULT_SETTINGS
+        );
+        normalized.presets = this.mergePresets(BUILTIN_PRESETS, parsed.presets || []);
+        return normalized;
       }
     } catch (e) {
       console.error('Error reading settings.json, using defaults', e);
     }
-    return { ...DEFAULT_SETTINGS };
+    return this.normalizeSettings({}, DEFAULT_SETTINGS);
   }
 
   public getSettings(): AppSettings {
@@ -389,9 +663,9 @@ export class AppStore {
   }
 
   public updateSettings(partial: Partial<AppSettings>): AppSettings {
-    this.settings = { ...this.settings, ...partial };
+    this.settings = this.normalizeSettings(partial, this.settings);
     try {
-      fs.writeFileSync(this.configPath, JSON.stringify(this.settings, null, 2), 'utf8');
+      atomicWriteFileSync(this.configPath, JSON.stringify(this.settings, null, 2), 0o600);
     } catch (e) {
       console.error('Failed to save settings', e);
     }
@@ -402,7 +676,8 @@ export class AppStore {
     try {
       if (fs.existsSync(this.historyPath)) {
         const data = fs.readFileSync(this.historyPath, 'utf8');
-        return JSON.parse(data);
+        const parsed = JSON.parse(data);
+        return Array.isArray(parsed) ? parsed : [];
       }
     } catch (e) {
       console.error('Error loading history.json', e);
@@ -414,7 +689,19 @@ export class AppStore {
     try {
       if (fs.existsSync(this.usagePath)) {
         const data = fs.readFileSync(this.usagePath, 'utf8');
-        return JSON.parse(data);
+        const parsed = JSON.parse(data);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            totalSeconds: Number(parsed.totalSeconds) || 0,
+            totalDictations: Number(parsed.totalDictations) || 0,
+            totalWords: Number(parsed.totalWords) || 0,
+            totalCharacters: Number(parsed.totalCharacters) || 0,
+            totalEstimatedCostUsd: Number(parsed.totalEstimatedCostUsd) || 0,
+            byProvider: parsed.byProvider && typeof parsed.byProvider === 'object' ? parsed.byProvider : {},
+            byAccount: parsed.byAccount && typeof parsed.byAccount === 'object' ? parsed.byAccount : {},
+            lastDictationTimestamp: parsed.lastDictationTimestamp,
+          };
+        }
       }
     } catch (e) {
       console.error('Error loading usage.json', e);
@@ -456,7 +743,7 @@ export class AppStore {
   }
 
   private enqueueWrite(kind: 'history' | 'usage', filePath: string, payload: string): void {
-    const write = () => fs.promises.writeFile(filePath, payload, 'utf8').then(() => undefined, (err) => {
+    const write = () => atomicWriteFile(filePath, payload).then(() => undefined, (err) => {
       console.error(`Failed to save ${filePath}`, err);
     });
     if (kind === 'history') {
@@ -464,6 +751,23 @@ export class AppStore {
     } else {
       this.usageQueue = this.usageQueue.then(write, write);
     }
+  }
+
+  public flushSync(): void {
+    try {
+      atomicWriteFileSync(this.historyPath, JSON.stringify(this.history));
+    } catch (e) {
+      console.error('Failed to flush history on shutdown', e);
+    }
+    try {
+      atomicWriteFileSync(this.usagePath, JSON.stringify(this.usage));
+    } catch (e) {
+      console.error('Failed to flush usage on shutdown', e);
+    }
+  }
+
+  public async flush(): Promise<void> {
+    await Promise.allSettled([this.historyQueue, this.usageQueue]);
   }
 
   private saveUsage(data: StoredUsageData = this.usage): void {
@@ -497,12 +801,47 @@ export class AppStore {
       this.usage.byProvider = {};
     }
     const prov = record.sttProvider || 'other';
+    const latency = record.timings?.totalMs || 0;
+    const cost = record.estimatedCostUsd || 0;
+
+    this.usage.totalEstimatedCostUsd =
+      Math.round(((this.usage.totalEstimatedCostUsd || 0) + cost) * 100000) / 100000;
+
     if (!this.usage.byProvider[prov]) {
-      this.usage.byProvider[prov] = { seconds: 0, dictations: 0, words: 0 };
+      this.usage.byProvider[prov] = { seconds: 0, dictations: 0, words: 0, totalLatencyMs: 0, estimatedCostUsd: 0 };
     }
     this.usage.byProvider[prov].seconds += dur;
     this.usage.byProvider[prov].dictations += 1;
     this.usage.byProvider[prov].words += words;
+    this.usage.byProvider[prov].totalLatencyMs = (this.usage.byProvider[prov].totalLatencyMs || 0) + latency;
+    this.usage.byProvider[prov].estimatedCostUsd =
+      Math.round(((this.usage.byProvider[prov].estimatedCostUsd || 0) + cost) * 100000) / 100000;
+
+    if (!this.usage.byAccount) {
+      this.usage.byAccount = {};
+    }
+    const acctKey = record.accountId || `default:${prov}`;
+    const acctLabel = record.accountLabel || `${prov.toUpperCase()} (Default)`;
+    if (!this.usage.byAccount[acctKey]) {
+      this.usage.byAccount[acctKey] = {
+        label: acctLabel,
+        provider: prov,
+        seconds: 0,
+        dictations: 0,
+        words: 0,
+        totalLatencyMs: 0,
+        avgLatencyMs: 0,
+        estimatedCostUsd: 0,
+      };
+    }
+    const acct = this.usage.byAccount[acctKey];
+    acct.label = acctLabel;
+    acct.seconds += dur;
+    acct.dictations += 1;
+    acct.words += words;
+    acct.totalLatencyMs = (acct.totalLatencyMs || 0) + latency;
+    acct.avgLatencyMs = acct.dictations > 0 ? Math.round((acct.totalLatencyMs || 0) / acct.dictations) : 0;
+    acct.estimatedCostUsd = Math.round(((acct.estimatedCostUsd || 0) + cost) * 100000) / 100000;
 
     this.saveUsage();
   }
@@ -522,7 +861,9 @@ export class AppStore {
       totalWords,
       totalCharacters: this.usage.totalCharacters || 0,
       estimatedTypingMinutesSaved,
+      totalEstimatedCostUsd: this.usage.totalEstimatedCostUsd || 0,
       byProvider: this.usage.byProvider || {},
+      byAccount: this.usage.byAccount || {},
       lastDictationTimestamp: this.usage.lastDictationTimestamp,
     };
   }
@@ -533,10 +874,149 @@ export class AppStore {
       totalDictations: 0,
       totalWords: 0,
       totalCharacters: 0,
+      totalEstimatedCostUsd: 0,
       byProvider: {},
+      byAccount: {},
     };
     this.saveUsage();
     return this.getUsageStats();
+  }
+
+  // --- Multi-Account Keychain Management ---
+
+  public upsertAccount(account: ProviderAccount, secret?: string): AppSettings {
+    const id = account.id || `acct_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    if (secret !== undefined && secret.trim()) {
+      this.secrets.setSecret(`account:${id}`, secret.trim());
+    }
+    const cleanAccount: ProviderAccount = {
+      ...account,
+      id,
+      hasSecret: this.secrets.hasSecret(`account:${id}`),
+    };
+    const existing = this.settings.accounts.find((a) => a.id === id);
+    const nextAccounts = existing
+      ? this.settings.accounts.map((a) => (a.id === id ? cleanAccount : a))
+      : [...this.settings.accounts, cleanAccount];
+    return this.updateSettings({ accounts: nextAccounts });
+  }
+
+  public deleteAccount(id: string): AppSettings {
+    this.secrets.deleteSecret(`account:${id}`);
+    const nextAccounts = this.settings.accounts.filter((a) => a.id !== id);
+    const nextFailover = this.settings.failoverAccountIds.filter((fid) => fid !== id);
+    return this.updateSettings({
+      accounts: nextAccounts,
+      failoverAccountIds: nextFailover,
+      activeSttAccountId: this.settings.activeSttAccountId === id ? '' : this.settings.activeSttAccountId,
+      activeLlmAccountId: this.settings.activeLlmAccountId === id ? '' : this.settings.activeLlmAccountId,
+    });
+  }
+
+  public getAccountSecret(id: string): string {
+    return this.secrets.getSecret(`account:${id}`);
+  }
+
+  // --- Workspace Profiles ---
+
+  public applyProfile(profileId: string): AppSettings {
+    const profile = this.settings.profiles.find((p) => p.id === profileId);
+    if (!profile) return this.settings;
+    return this.updateSettings({
+      activeProfileId: profile.id,
+      activeSttProvider: profile.offlineOnly ? 'local' : profile.activeSttProvider,
+      activeLlmProvider: profile.offlineOnly ? 'none' : profile.activeLlmProvider,
+      activePresetId: profile.activePresetId || this.settings.activePresetId,
+      activeSttAccountId: profile.offlineOnly ? '' : (profile.activeSttAccountId ?? ''),
+      activeLlmAccountId: profile.offlineOnly ? '' : (profile.activeLlmAccountId ?? ''),
+    });
+  }
+
+  // --- Failed-Audio Recovery Queue ("Never Lose a Dictation") ---
+
+  private loadFailedAudios(): FailedAudioRecord[] {
+    try {
+      if (!fs.existsSync(this.failedAudioIndexPath)) return [];
+      const parsed = JSON.parse(fs.readFileSync(this.failedAudioIndexPath, 'utf8'));
+      if (!Array.isArray(parsed)) return [];
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      const valid: FailedAudioRecord[] = [];
+      for (const item of parsed as FailedAudioRecord[]) {
+        if (item.timestamp >= cutoff && item.filePath && fs.existsSync(item.filePath)) {
+          valid.push(item);
+        } else if (item.filePath && fs.existsSync(item.filePath)) {
+          try { fs.unlinkSync(item.filePath); } catch { /* ignore */ }
+        }
+      }
+      return valid.slice(0, 5);
+    } catch {
+      return [];
+    }
+  }
+
+  private persistFailedAudios(): void {
+    try {
+      if (!fs.existsSync(this.failedAudioDir)) {
+        fs.mkdirSync(this.failedAudioDir, { recursive: true });
+      }
+      atomicWriteFileSync(this.failedAudioIndexPath, JSON.stringify(this.failedAudios, null, 2));
+    } catch (err) {
+      console.error('Failed to persist failed-audio index:', err);
+    }
+  }
+
+  public saveFailedAudio(
+    audioBuffer: Buffer,
+    meta: { durationSeconds: number; mimeType: string; error: string; provider: string; targetApp?: string }
+  ): FailedAudioRecord {
+    if (!fs.existsSync(this.failedAudioDir)) {
+      fs.mkdirSync(this.failedAudioDir, { recursive: true });
+    }
+    const id = `fail_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const ext = meta.mimeType.includes('webm') ? 'webm' : meta.mimeType.includes('ogg') ? 'ogg' : 'wav';
+    const filePath = path.join(this.failedAudioDir, `${id}.${ext}`);
+    fs.writeFileSync(filePath, audioBuffer);
+
+    const record: FailedAudioRecord = {
+      id,
+      timestamp: Date.now(),
+      durationSeconds: Math.max(1, Math.round(meta.durationSeconds)),
+      mimeType: meta.mimeType,
+      filePath,
+      error: meta.error,
+      provider: meta.provider,
+      targetApp: meta.targetApp,
+    };
+
+    this.failedAudios.unshift(record);
+    // Keep at most 5 failed audio recordings on disk
+    while (this.failedAudios.length > 5) {
+      const removed = this.failedAudios.pop();
+      if (removed?.filePath && fs.existsSync(removed.filePath)) {
+        try { fs.unlinkSync(removed.filePath); } catch { /* ignore */ }
+      }
+    }
+    this.persistFailedAudios();
+    return record;
+  }
+
+  public getFailedAudios(): FailedAudioRecord[] {
+    return this.failedAudios.filter((r) => fs.existsSync(r.filePath));
+  }
+
+  public readFailedAudioBuffer(id: string): { record: FailedAudioRecord; buffer: Buffer } | null {
+    const record = this.failedAudios.find((r) => r.id === id);
+    if (!record || !fs.existsSync(record.filePath)) return null;
+    return { record, buffer: fs.readFileSync(record.filePath) };
+  }
+
+  public removeFailedAudio(id: string): void {
+    const target = this.failedAudios.find((r) => r.id === id);
+    if (target?.filePath && fs.existsSync(target.filePath)) {
+      try { fs.unlinkSync(target.filePath); } catch { /* ignore */ }
+    }
+    this.failedAudios = this.failedAudios.filter((r) => r.id !== id);
+    this.persistFailedAudios();
   }
 
   public clearHistory(): void {

@@ -45,7 +45,7 @@ func emit(_ output: SpeechOutput) {
 }
 
 DispatchQueue.global(qos: .userInitiated).async {
-    _ = finished.wait(timeout: .now() + 90)
+    _ = finished.wait(timeout: .now() + 40)
     emit(payload)
     CFRunLoopStop(CFRunLoopGetMain())
 }
@@ -65,11 +65,26 @@ SFSpeechRecognizer.requestAuthorization { status in
         let request = SFSpeechURLRecognitionRequest(url: audioURL)
         request.shouldReportPartialResults = true
 
+        var latestPartial = ""
+
         recognizer.recognitionTask(with: request) { result, error in
-            if let result = result, result.isFinal {
-                finish(SpeechOutput(text: result.bestTranscription.formattedString))
-            } else if result == nil, let error = error {
-                finish(SpeechOutput(error: error.localizedDescription))
+            if let result = result {
+                let candidate = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    latestPartial = candidate
+                }
+                if result.isFinal {
+                    finish(SpeechOutput(text: latestPartial))
+                    return
+                }
+            }
+            if let error = error {
+                // Avoid hanging until timeout when macOS returns an error alongside a non-final partial result
+                if !latestPartial.isEmpty {
+                    finish(SpeechOutput(text: latestPartial))
+                } else {
+                    finish(SpeechOutput(error: error.localizedDescription))
+                }
             }
         }
     }

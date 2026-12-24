@@ -12,10 +12,11 @@ export const UsageMeter: React.FC<UsageMeterProps> = ({ stats, onReset, compact 
   const [showConfirmReset, setShowConfirmReset] = useState(false);
 
   const formatAudioTime = (seconds: number) => {
-    if (!seconds || seconds <= 0) return '0s';
-    const hrs = Math.floor(seconds / 3600);
-    const mins = Math.floor((seconds % 3600) / 60);
-    const secs = seconds % 60;
+    const rounded = Math.round(seconds || 0);
+    if (rounded <= 0) return '0s';
+    const hrs = Math.floor(rounded / 3600);
+    const mins = Math.floor((rounded % 3600) / 60);
+    const secs = rounded % 60;
 
     if (hrs > 0) {
       return `${hrs}h ${mins}m ${secs}s`;
@@ -48,6 +49,10 @@ export const UsageMeter: React.FC<UsageMeterProps> = ({ stats, onReset, compact 
     ([, prov]) => prov.seconds > 0 || prov.dictations > 0
   );
 
+  const accountEntries = Object.entries(stats.byAccount || {}).filter(
+    ([, acct]) => acct.seconds > 0 || acct.dictations > 0
+  );
+
   const getProviderColor = (providerName: string) => {
     switch (providerName.toLowerCase()) {
       case 'vercel':
@@ -64,6 +69,10 @@ export const UsageMeter: React.FC<UsageMeterProps> = ({ stats, onReset, compact 
         return 'from-purple-500 to-pink-500';
       case 'anthropic':
         return 'from-amber-600 to-orange-500';
+      case 'cloudflare':
+        return 'from-orange-500 to-yellow-400';
+      case 'local':
+        return 'from-indigo-500 to-sky-400';
       default:
         return 'from-neutral-500 to-neutral-400';
     }
@@ -209,7 +218,7 @@ export const UsageMeter: React.FC<UsageMeterProps> = ({ stats, onReset, compact 
             {stats.totalDictations}
           </div>
           <div className="text-[10px] text-neutral-400">
-            avg {avgSeconds}s ({avgWords} words)
+            avg {avgSeconds}s ({avgWords} words){stats.totalEstimatedCostUsd ? ` • ~$${stats.totalEstimatedCostUsd.toFixed(4)}` : ''}
           </div>
         </div>
       </div>
@@ -283,6 +292,31 @@ export const UsageMeter: React.FC<UsageMeterProps> = ({ stats, onReset, compact 
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+      {/* Per-Account Latency & Cost Breakdown */}
+      {accountEntries.length > 0 && (
+        <div className="space-y-2 pt-1 border-t border-neutral-800/80">
+          <div className="flex items-center justify-between text-xs font-medium text-neutral-300">
+            <span>Per-Account Latency & Spend</span>
+            <span className="text-[11px] text-neutral-400">{accountEntries.length} account{accountEntries.length > 1 ? 's' : ''}</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {accountEntries.map(([acctId, acct]) => (
+              <div key={acctId} className="p-2.5 rounded-lg bg-neutral-950/50 border border-neutral-800/70 text-xs flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-semibold text-neutral-200 truncate">{acct.label}</div>
+                  <div className="text-[10px] text-neutral-400">
+                    {acct.dictations} runs • {formatAudioTime(acct.seconds)}
+                  </div>
+                </div>
+                <div className="text-right font-mono text-[11px] shrink-0">
+                  {acct.avgLatencyMs > 0 && <div className="text-cyan-300">{acct.avgLatencyMs}ms avg</div>}
+                  <div className="text-emerald-400">${(acct.estimatedCostUsd || 0).toFixed(4)}</div>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
